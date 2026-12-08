@@ -740,6 +740,7 @@ class TestGroundingModes(unittest.IsolatedAsyncioTestCase):
         fake_response.candidates = [candidate]
 
         fake_chat = MagicMock()
+        fake_chat.send_message_stream = None
         fake_chat.send_message = AsyncMock(return_value=fake_response)
 
         fake_client = MagicMock()
@@ -962,6 +963,49 @@ class TestGroundingModes(unittest.IsolatedAsyncioTestCase):
             fields["🌍 Grounding Setting"],
             "**Google Built-in Grounding *(fallback: Bot Web Search)***"
         )
+
+    async def test_info_displays_fallback_reason_and_retry_recovery(self):
+        with patch.object(LLMBot, "load_settings", return_value={"llm_provider": "GEMINI"}), \
+             patch.object(LLMBot, "load_prompts", return_value={"default": "Helpful."}), \
+             patch.object(LLMBot, "load_banned_words", return_value=[]):
+            bot = LLMBot()
+
+        interaction = MagicMock()
+        interaction.client = bot
+        interaction.response.send_message = AsyncMock()
+
+        # Case 1: Fallback used with reason
+        bot.last_response_info = {
+            "provider": "GEMINI",
+            "model": "gemini-2.5-flash-lite",
+            "temperature": 0.7,
+            "grounding_mode": "off",
+            "grounding_enabled": False,
+            "grounding_used": False,
+            "system_prompt": "Helpful.",
+            "prompt_name": "default",
+            "random_mode": False,
+            "image_processing_used": False,
+            "fallback_used": True,
+            "fallback_model": "gemini-2.5-flash-lite",
+            "fallback_reason": "503 unavailable after 2 retries",
+            "primary_retries": 2,
+        }
+        await info_command.callback(interaction)
+        embed1 = interaction.response.send_message.call_args[1]["embed"]
+        fields1 = {f.name: f.value for f in embed1.fields}
+        self.assertEqual(fields1["🔄 Fallback Used"], "**Yes** *(503 unavailable after 2 retries)*")
+        self.assertIn("Primary TTFT:", fields1["⏱️ Timeout"])
+
+        # Case 2: Primary recovered after 1 retry
+        interaction.response.send_message.reset_mock()
+        bot.last_response_info["fallback_used"] = False
+        bot.last_response_info["fallback_reason"] = None
+        bot.last_response_info["primary_retries"] = 1
+        await info_command.callback(interaction)
+        embed2 = interaction.response.send_message.call_args[1]["embed"]
+        fields2 = {f.name: f.value for f in embed2.fields}
+        self.assertEqual(fields2["🔄 Fallback Used"], "**No** *(recovered after 1 retry)*")
 
 
 if __name__ == "__main__":

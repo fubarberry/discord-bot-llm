@@ -2,9 +2,14 @@
 import os
 import json
 import re
+import time
+import inspect
 import asyncio
 import urllib.parse
 from typing import List, Dict, Optional, Any, Callable, Awaitable, Tuple
+
+DEFAULT_PRIMARY_RETRIES = 2
+PRIMARY_RETRY_BACKOFFS = (0.5, 1.5)
 
 try:
     from google import genai
@@ -72,6 +77,85 @@ def _get_default_fallback_timeout() -> float:
         return float(os.getenv("GEMINI_FALLBACK_TIMEOUT", 30.0))
     except ValueError:
         return 30.0
+
+
+def _get_default_primary_retries() -> int:
+    """Reads gemini_primary_retries from settings.json or env, defaulting to DEFAULT_PRIMARY_RETRIES."""
+    try:
+        with open("settings.json", "r") as f:
+            data = json.load(f)
+            if "gemini_primary_retries" in data and data["gemini_primary_retries"] is not None:
+                return max(0, int(data["gemini_primary_retries"]))
+    except Exception:
+        pass
+    try:
+        return max(0, int(os.getenv("GEMINI_PRIMARY_RETRIES", DEFAULT_PRIMARY_RETRIES)))
+    except ValueError:
+        return DEFAULT_PRIMARY_RETRIES
+
+
+def _is_fast_retryable_error(error: Exception) -> bool:
+    """
+    Returns True only for fast transient server overload errors (503/502) where
+    retrying the primary model briefly makes sense. Returns False for timeouts and 429s.
+    """
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+        return False
+
+    error_msg = str(error).lower()
+    non_retryable_indicators = [
+        "timeout",
+        "timed out",
+        "deadline_exceeded",
+        "504",
+        "429",
+        "resource_exhausted",
+        "rate limit",
+        "quota",
+    ]
+    if any(ind in error_msg for ind in non_retryable_indicators):
+        return False
+
+    retryable_indicators = [
+        "503",
+        "unavailable",
+        "overloaded",
+        "high demand",
+        "502",
+        "bad gateway",
+    ]
+    return any(ind in error_msg for ind in retryable_indicators)
+
+
+def _classify_fallback_reason(error: Exception, timeout: Optional[float] = None, retries: int = 0) -> str:
+    """Produces a concise human-readable fallback reason for logs, status updates, and Discord footers."""
+    error_msg = str(error).lower()
+    is_to = isinstance(error, (asyncio.TimeoutError, TimeoutError))
+
+    if is_to:
+        if "stream" in error_msg:
+            return "stream stalled"
+        if timeout is not None:
+            return f"timeout after {timeout:g}s"
+        return "timeout"
+
+    if any(k in error_msg for k in ("503", "unavailable", "overloaded", "high demand")):
+        base = "503 unavailable"
+    elif any(k in error_msg for k in ("429", "resource_exhausted", "rate limit", "quota")):
+        base = "429 rate limit"
+    elif "504" in error_msg or "deadline_exceeded" in error_msg:
+        base = "504 deadline exceeded"
+    elif "502" in error_msg or "bad gateway" in error_msg:
+        base = "502 bad gateway"
+    elif "timed out" in error_msg or "timeout" in error_msg:
+        return f"timeout after {timeout:g}s" if timeout is not None else "timeout"
+    else:
+        base = "transient error"
+
+    if retries > 0:
+        unit = "retry" if retries == 1 else "retries"
+        return f"{base} after {retries} {unit}"
+    return base
 
 
 def _is_transient_or_overload_error(error: Exception) -> bool:
@@ -209,6 +293,60 @@ def _append_google_grounding_citations(text: str, sources: List[Dict[str, str]])
     return text.rstrip() + "\n\n" + "\n".join(lines)
 
 
+def _extract_chunk_text(chunk: Any) -> str:
+    """Safely extracts non-thought text from a streaming chunk or response."""
+    candidates = getattr(chunk, "candidates", None)
+    if isinstance(candidates, (list, tuple)) and candidates:
+        c = candidates[0]
+        content = getattr(c, "content", None)
+        parts = getattr(content, "parts", None) if content is not None else None
+        if isinstance(parts, (list, tuple)) and parts:
+            pieces: List[str] = []
+            for p in parts:
+                if getattr(p, "thought", False) is True:
+                    continue
+                txt = getattr(p, "text", None)
+                if isinstance(txt, str) and txt:
+                    pieces.append(txt)
+            if pieces:
+                return "".join(pieces)
+
+    try:
+        txt = getattr(chunk, "text", None)
+        if isinstance(txt, str) and txt:
+            return txt
+    except Exception:
+        pass
+    return ""
+
+
+def _format_empty_response_error(response_obj: Any, model_name: str) -> str:
+    """Formats diagnostics when a Gemini response contains no text."""
+    candidates = getattr(response_obj, "candidates", None) if response_obj is not None else None
+    if isinstance(candidates, (list, tuple)) and candidates:
+        c = candidates[0]
+        reason = getattr(c, "finish_reason", "UNKNOWN")
+        part_details = []
+        content = getattr(c, "content", None)
+        parts = getattr(content, "parts", None) if content is not None else None
+        if isinstance(parts, (list, tuple)):
+            for p in parts:
+                if hasattr(p, "function_call") and p.function_call:
+                    part_details.append(f"FunctionCall({p.function_call.name})")
+                elif hasattr(p, "executable_code") and p.executable_code:
+                    part_details.append("ExecutableCode")
+                else:
+                    try:
+                        part_details.append(f"Part(model_dump={p.model_dump()})")
+                    except Exception:
+                        part_details.append("Part")
+        dump_info = ", ".join(part_details)
+        print(f"Warning: response.text is None for model {model_name}. Finish reason: {reason}. Info: {dump_info}")
+        return f"⚠️ **Gemini Error**: Model returned no text. Finish reason: {reason}."
+
+    return "⚠️ **Gemini Error**: No candidate responses received from the model."
+
+
 async def _execute_gemini_request(
     client: Any,
     model_name: str,
@@ -219,9 +357,10 @@ async def _execute_gemini_request(
     temperature: Optional[float],
     timeout: Optional[float],
     use_google_search: bool = False,
-    metadata: Optional[Dict[str, Any]] = None
+    metadata: Optional[Dict[str, Any]] = None,
+    stream_total_timeout: Optional[float] = None
 ) -> str:
-    """Executes a single Gemini chat request with timeout handling."""
+    """Executes a single Gemini chat request, preferring streaming with a TTFT timeout."""
     if not hasattr(client, 'aio'):
         raise RuntimeError("Async client is not available in the installed google-genai library.")
 
@@ -259,9 +398,119 @@ async def _execute_gemini_request(
                 )
             )
         message_parts.append(types.Part.from_text(text=prompt))
-        send_coro = chat.send_message(message_parts)
+        message_input: Any = message_parts
     else:
-        send_coro = chat.send_message(prompt)
+        message_input = prompt
+
+    stream_fn = getattr(chat, "send_message_stream", None)
+
+    if callable(stream_fn):
+        ttft_timeout = timeout if (timeout and timeout > 0) else None
+        total_timeout = (
+            stream_total_timeout
+            if stream_total_timeout is not None
+            else (max(60.0, ttft_timeout * 3.0) if ttft_timeout else None)
+        )
+        inter_chunk_timeout = max(ttft_timeout, 15.0) if ttft_timeout else None
+
+        ttft_deadline = (time.monotonic() + ttft_timeout) if ttft_timeout else None
+        total_deadline = (time.monotonic() + total_timeout) if total_timeout else None
+
+        stream_obj = stream_fn(message_input)
+        if inspect.isawaitable(stream_obj):
+            if ttft_timeout:
+                stream_obj = await asyncio.wait_for(stream_obj, timeout=ttft_timeout)
+            else:
+                stream_obj = await stream_obj
+
+        collected_text_parts: List[str] = []
+        any_grounding_meta = False
+        merged_sources: List[Dict[str, str]] = []
+        seen_source_uris = set()
+        merged_queries: List[str] = []
+        seen_queries = set()
+        last_chunk = None
+        received_first_chunk = False
+
+        aiter = stream_obj.__aiter__()
+        try:
+            while True:
+                if not received_first_chunk:
+                    step_timeout = None
+                    if ttft_deadline is not None:
+                        step_timeout = ttft_deadline - time.monotonic()
+                        if step_timeout <= 0:
+                            raise asyncio.TimeoutError(f"TTFT timed out after {ttft_timeout}s")
+                else:
+                    step_timeout = None
+                    if total_deadline is not None:
+                        rem_total = total_deadline - time.monotonic()
+                        if rem_total <= 0:
+                            raise asyncio.TimeoutError("Gemini stream stalled mid-response")
+                        step_timeout = min(inter_chunk_timeout, rem_total) if inter_chunk_timeout else rem_total
+
+                try:
+                    next_coro = aiter.__anext__()
+                    if step_timeout is not None:
+                        chunk = await asyncio.wait_for(next_coro, timeout=step_timeout)
+                    else:
+                        chunk = await next_coro
+                except StopAsyncIteration:
+                    break
+                except (asyncio.TimeoutError, TimeoutError):
+                    if not received_first_chunk:
+                        raise asyncio.TimeoutError(f"TTFT timed out after {ttft_timeout}s")
+                    raise asyncio.TimeoutError("Gemini stream stalled mid-response")
+
+                received_first_chunk = True
+                last_chunk = chunk
+
+                piece = _extract_chunk_text(chunk)
+                if piece:
+                    collected_text_parts.append(piece)
+
+                if use_google_search:
+                    has_meta, chunk_sources, chunk_queries = _extract_google_grounding_sources(chunk)
+                    if has_meta:
+                        any_grounding_meta = True
+                    for q in chunk_queries:
+                        if q not in seen_queries:
+                            seen_queries.add(q)
+                            merged_queries.append(q)
+                    for s in chunk_sources:
+                        uri = s.get("uri")
+                        if uri and uri not in seen_source_uris and len(merged_sources) < 5:
+                            seen_source_uris.add(uri)
+                            merged_sources.append(s)
+        finally:
+            aclose_fn = getattr(stream_obj, "aclose", None)
+            if callable(aclose_fn):
+                try:
+                    close_res = aclose_fn()
+                    if inspect.isawaitable(close_res):
+                        await close_res
+                except Exception:
+                    pass
+
+        print(f"Successfully received response from Gemini API ({model_name}).")
+        result_text = "".join(collected_text_parts).strip()
+        if not result_text:
+            return _format_empty_response_error(last_chunk, model_name)
+
+        if use_google_search:
+            did_search = bool(merged_queries or merged_sources) if any_grounding_meta else True
+            if metadata is not None:
+                metadata["grounding_used"] = did_search
+                metadata["grounding_method"] = "google"
+                if merged_queries:
+                    metadata["google_search_queries"] = merged_queries
+            if merged_sources:
+                result_text = _append_google_grounding_citations(result_text, merged_sources)
+
+        return result_text
+
+    # Non-streaming fallback if send_message_stream is unavailable
+    send_coro = chat.send_message(message_input)
 
     if timeout and timeout > 0:
         response = await asyncio.wait_for(send_coro, timeout=timeout)
@@ -273,11 +522,12 @@ async def _execute_gemini_request(
     if response.text:
         result_text = response.text.strip()
     elif hasattr(response, "candidates") and response.candidates:
-        # Fallback: if response.text is None, iteratively extract any text from the parts
         c = response.candidates[0]
         if hasattr(c, "content") and c.content and hasattr(c.content, "parts") and c.content.parts:
             extracted_text = ""
             for p in c.content.parts:
+                if getattr(p, "thought", False) is True:
+                    continue
                 if hasattr(p, "text") and p.text:
                     extracted_text += p.text
 
@@ -285,19 +535,7 @@ async def _execute_gemini_request(
                 result_text = extracted_text.strip()
 
         if result_text is None:
-            reason = getattr(c, "finish_reason", "UNKNOWN")
-            part_details = []
-            if hasattr(c, "content") and hasattr(c.content, "parts"):
-                for p in c.content.parts:
-                    if hasattr(p, "function_call") and p.function_call:
-                        part_details.append(f"FunctionCall({p.function_call.name})")
-                    elif hasattr(p, "executable_code") and p.executable_code:
-                        part_details.append("ExecutableCode")
-                    else:
-                        part_details.append(f"Part(model_dump={p.model_dump()})")
-            dump_info = ", ".join(part_details)
-            print(f"Warning: response.text is None for model {model_name}. Finish reason: {reason}. Info: {dump_info}")
-            return f"⚠️ **Gemini Error**: Model returned no text. Finish reason: {reason}."
+            return _format_empty_response_error(response, model_name)
     else:
         return "⚠️ **Gemini Error**: No candidate responses received from the model."
 
@@ -327,7 +565,8 @@ async def get_llm_response(
     timeout: Optional[float] = None,
     fallback_timeout: Optional[float] = None,
     metadata: Optional[Dict[str, Any]] = None,
-    status_callback: Optional[Callable[[str], Awaitable[None]]] = None
+    status_callback: Optional[Callable[[str], Awaitable[None]]] = None,
+    max_retries: Optional[int] = None
 ) -> Optional[str]:
     """
     Sends a prompt to the Google Gemini API and gets a response.
@@ -404,74 +643,107 @@ async def get_llm_response(
         metadata["primary_model"] = active_model
         metadata["fallback_model"] = active_fallback
         metadata["fallback_used"] = False
+        metadata["fallback_reason"] = None
+        metadata["primary_retries"] = 0
         if temperature is not None:
             metadata["temperature"] = temperature
 
-    try:
-        res = await _execute_gemini_request(
-            client=client,
-            model_name=active_model,
-            prompt=prompt,
-            system_prompt=system_prompt,
-            history=history,
-            images=images,
-            temperature=temperature,
-            timeout=active_timeout,
-            **extra_exec_kwargs
-        )
-        return res
-    except Exception as primary_exc:
-        error_msg = str(primary_exc)
-        print(f"Gemini API Exception ({active_model}): {error_msg}")
+    active_max_retries = max(0, max_retries) if max_retries is not None else _get_default_primary_retries()
+    start_time = time.monotonic()
+    total_budget = active_timeout if (active_timeout and active_timeout > 0) else None
+    attempt_timeout = active_timeout
+    retries_attempted = 0
+    primary_exc: Optional[Exception] = None
 
-        can_fallback = (
-            bool(active_fallback)
-            and active_fallback.strip().lower() != active_model.strip().lower()
-            and _is_transient_or_overload_error(primary_exc)
-        )
+    while True:
+        try:
+            res = await _execute_gemini_request(
+                client=client,
+                model_name=active_model,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                history=history,
+                images=images,
+                temperature=temperature,
+                timeout=attempt_timeout,
+                **extra_exec_kwargs
+            )
+            if metadata is not None:
+                metadata["primary_retries"] = retries_attempted
+            return res
+        except Exception as exc:
+            error_msg = str(exc)
+            print(f"Gemini API Exception ({active_model}): {error_msg}")
 
-        if can_fallback:
-            is_timeout = isinstance(primary_exc, (asyncio.TimeoutError, TimeoutError))
-            reason = f"timed out after {active_timeout}s" if is_timeout else "overloaded / unavailable"
-            print(f"Primary model '{active_model}' was {reason}. Attempting fallback to '{active_fallback}' (Timeout: {active_fallback_timeout}s)...")
+            if _is_fast_retryable_error(exc) and retries_attempted < active_max_retries:
+                backoff = PRIMARY_RETRY_BACKOFFS[min(retries_attempted, len(PRIMARY_RETRY_BACKOFFS) - 1)]
+                if total_budget is not None:
+                    elapsed = time.monotonic() - start_time
+                    if elapsed + backoff >= total_budget:
+                        primary_exc = exc
+                        break
 
-            if status_callback:
-                try:
-                    await status_callback(f"⚠️ Primary model `{active_model}` was {reason}. Switching to fallback model `{active_fallback}`...")
-                except Exception as cb_err:
-                    print(f"Error calling status_callback: {cb_err}")
+                retries_attempted += 1
+                print(f"Transient overload on '{active_model}'; retrying primary ({retries_attempted}/{active_max_retries}) in {backoff}s...")
+                await asyncio.sleep(backoff)
+                if total_budget is not None:
+                    remaining_budget = total_budget - (time.monotonic() - start_time)
+                    attempt_timeout = max(1.0, remaining_budget)
+                continue
 
+            primary_exc = exc
+            break
+
+    assert primary_exc is not None
+    can_fallback = (
+        bool(active_fallback)
+        and active_fallback.strip().lower() != active_model.strip().lower()
+        and _is_transient_or_overload_error(primary_exc)
+    )
+
+    if can_fallback:
+        short_reason = _classify_fallback_reason(primary_exc, timeout=active_timeout, retries=retries_attempted)
+        print(f"Primary model '{active_model}' failed ({short_reason}). Attempting fallback to '{active_fallback}' (Timeout: {active_fallback_timeout}s)...")
+
+        if status_callback:
             try:
-                fallback_res = await _execute_gemini_request(
-                    client=client,
-                    model_name=active_fallback,
-                    prompt=prompt,
-                    system_prompt=system_prompt,
-                    history=history,
-                    images=images,
-                    temperature=temperature,
-                    timeout=active_fallback_timeout,
-                    **extra_exec_kwargs
-                )
+                await status_callback(f"⚠️ Primary model `{active_model}` failed ({short_reason}). Switching to fallback model `{active_fallback}`...")
+            except Exception as cb_err:
+                print(f"Error calling status_callback: {cb_err}")
 
-                if metadata is not None:
-                    metadata["model"] = active_fallback
-                    metadata["fallback_used"] = True
-                    metadata["fallback_model"] = active_fallback
+        try:
+            fallback_res = await _execute_gemini_request(
+                client=client,
+                model_name=active_fallback,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                history=history,
+                images=images,
+                temperature=temperature,
+                timeout=active_fallback_timeout,
+                **extra_exec_kwargs
+            )
 
-                print(f"Successfully received response from fallback Gemini model '{active_fallback}'.")
-                return fallback_res
+            if metadata is not None:
+                metadata["model"] = active_fallback
+                metadata["fallback_used"] = True
+                metadata["fallback_model"] = active_fallback
+                metadata["fallback_reason"] = short_reason
+                metadata["primary_retries"] = retries_attempted
 
-            except Exception as fallback_exc:
-                print(f"Gemini fallback model '{active_fallback}' also failed: {fallback_exc}")
-                return _format_fallback_failure(
-                    primary_model=active_model,
-                    primary_err=primary_exc,
-                    fallback_model=active_fallback,
-                    fallback_err=fallback_exc,
-                    timeout=active_timeout,
-                    fallback_timeout=active_fallback_timeout
-                )
+            print(f"Successfully received response from fallback Gemini model '{active_fallback}'.")
+            return fallback_res
 
-        return _format_gemini_error(primary_exc, active_model, active_timeout)
+        except Exception as fallback_exc:
+            print(f"Gemini fallback model '{active_fallback}' also failed: {fallback_exc}")
+            return _format_fallback_failure(
+                primary_model=active_model,
+                primary_err=primary_exc,
+                fallback_model=active_fallback,
+                fallback_err=fallback_exc,
+                timeout=active_timeout,
+                fallback_timeout=active_fallback_timeout
+            )
+
+    return _format_gemini_error(primary_exc, active_model, active_timeout)
 

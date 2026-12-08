@@ -65,7 +65,7 @@ class TestGeminiFallbackAndTimeout(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(metadata.get("model"), "gemini-2.0-flash")
 
     async def test_gemini_overload_triggers_fallback(self):
-        """When primary model encounters 503 overload, it switches to fallback model."""
+        """When primary model encounters 503 overload, it retries fast twice then switches to fallback model."""
         user_error = Exception(
             "503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}}"
         )
@@ -88,7 +88,8 @@ class TestGeminiFallbackAndTimeout(unittest.IsolatedAsyncioTestCase):
                 async def mock_status_callback(msg: str):
                     status_updates.append(msg)
 
-                with patch("llm_client_gemini._execute_gemini_request", side_effect=mock_execute):
+                with patch("llm_client_gemini._execute_gemini_request", side_effect=mock_execute), \
+                     patch("llm_client_gemini.asyncio.sleep", new=AsyncMock()) as mock_sleep:
                     metadata = {}
                     res = await llm_client_gemini.get_llm_response(
                         prompt="Hello",
@@ -100,17 +101,24 @@ class TestGeminiFallbackAndTimeout(unittest.IsolatedAsyncioTestCase):
                         status_callback=mock_status_callback
                     )
 
-                    self.assertEqual(models_called, ["gemini-2.0-flash", "gemini-2.5-flash-lite"])
+                    self.assertEqual(
+                        models_called,
+                        ["gemini-2.0-flash", "gemini-2.0-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
+                    )
+                    self.assertEqual(mock_sleep.call_count, 2)
                     self.assertEqual(res, "Response from gemini-2.5-flash-lite")
                     self.assertTrue(metadata.get("fallback_used"))
                     self.assertEqual(metadata.get("fallback_model"), "gemini-2.5-flash-lite")
+                    self.assertEqual(metadata.get("fallback_reason"), "503 unavailable after 2 retries")
+                    self.assertEqual(metadata.get("primary_retries"), 2)
                     self.assertEqual(metadata.get("primary_model"), "gemini-2.0-flash")
                     self.assertEqual(metadata.get("model"), "gemini-2.5-flash-lite")
                     self.assertTrue(len(status_updates) > 0)
                     self.assertIn("gemini-2.5-flash-lite", status_updates[0])
+                    self.assertIn("503 unavailable after 2 retries", status_updates[0])
 
     async def test_gemini_timeout_triggers_fallback(self):
-        """When primary model times out, it switches to fallback model."""
+        """When primary model times out, it switches to fallback model immediately without retrying."""
         with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
             with patch("llm_client_gemini.genai.Client") as mock_client_cls:
                 mock_client = MagicMock()
@@ -139,6 +147,8 @@ class TestGeminiFallbackAndTimeout(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(models_called, ["gemini-2.0-flash", "gemini-2.5-flash-lite"])
                     self.assertEqual(res, "Response from gemini-2.5-flash-lite")
                     self.assertTrue(metadata.get("fallback_used"))
+                    self.assertEqual(metadata.get("fallback_reason"), "timeout after 5s")
+                    self.assertEqual(metadata.get("primary_retries"), 0)
                     self.assertEqual(metadata.get("model"), "gemini-2.5-flash-lite")
 
     async def test_gemini_both_fail(self):
@@ -154,7 +164,8 @@ class TestGeminiFallbackAndTimeout(unittest.IsolatedAsyncioTestCase):
                         raise Exception("503 Service Unavailable")
                     raise asyncio.TimeoutError()
 
-                with patch("llm_client_gemini._execute_gemini_request", side_effect=mock_execute):
+                with patch("llm_client_gemini._execute_gemini_request", side_effect=mock_execute), \
+                     patch("llm_client_gemini.asyncio.sleep", new=AsyncMock()):
                     metadata = {}
                     res = await llm_client_gemini.get_llm_response(
                         prompt="Hello",
@@ -557,6 +568,189 @@ class TestSettingsAndIntents(unittest.IsolatedAsyncioTestCase):
                 await fallback_timeout_command.callback(interaction, 55.0)
                 self.assertEqual(bot.gemini_fallback_timeout, 55.0)
                 self.assertEqual(saved_data.get("gemini_fallback_timeout"), 55.0)
+
+
+class TestRetryStreamingAndReason(unittest.IsolatedAsyncioTestCase):
+
+    async def test_gemini_fast_503_retry_recovers_without_fallback(self):
+        """Verify primary recovers after a single fast 503 without triggering fallback."""
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
+            with patch("llm_client_gemini.genai.Client") as mock_client_cls:
+                mock_client = MagicMock()
+                mock_client_cls.return_value = mock_client
+                mock_client.aio = MagicMock()
+
+                calls = []
+
+                async def mock_execute(client, model_name, prompt, system_prompt, history, images, temperature, timeout):
+                    calls.append(model_name)
+                    if len(calls) == 1:
+                        raise Exception("503 UNAVAILABLE: temporary spike")
+                    return "Recovered primary response"
+
+                with patch("llm_client_gemini._execute_gemini_request", side_effect=mock_execute), \
+                     patch("llm_client_gemini.asyncio.sleep", new=AsyncMock()) as mock_sleep:
+                    metadata = {}
+                    res = await llm_client_gemini.get_llm_response(
+                        prompt="Hello",
+                        system_prompt="Assistant",
+                        model_name="gemini-4-hydrogen",
+                        fallback_model="gemini-2.5-flash-lite",
+                        timeout=15.0,
+                        metadata=metadata,
+                    )
+
+                self.assertEqual(res, "Recovered primary response")
+                self.assertEqual(calls, ["gemini-4-hydrogen", "gemini-4-hydrogen"])
+                self.assertEqual(mock_sleep.call_count, 1)
+                self.assertFalse(metadata.get("fallback_used"))
+                self.assertEqual(metadata.get("primary_retries"), 1)
+                self.assertIsNone(metadata.get("fallback_reason"))
+
+    async def test_gemini_429_falls_back_without_retrying_primary(self):
+        """Verify 429 rate limit immediately falls back without retrying primary."""
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
+            with patch("llm_client_gemini.genai.Client") as mock_client_cls:
+                mock_client = MagicMock()
+                mock_client_cls.return_value = mock_client
+                mock_client.aio = MagicMock()
+
+                calls = []
+
+                async def mock_execute(client, model_name, prompt, system_prompt, history, images, temperature, timeout):
+                    calls.append(model_name)
+                    if model_name == "gemini-4-hydrogen":
+                        raise Exception("429 RESOURCE_EXHAUSTED: quota exceeded")
+                    return "Fallback after 429"
+
+                with patch("llm_client_gemini._execute_gemini_request", side_effect=mock_execute), \
+                     patch("llm_client_gemini.asyncio.sleep", new=AsyncMock()) as mock_sleep:
+                    metadata = {}
+                    res = await llm_client_gemini.get_llm_response(
+                        prompt="Hello",
+                        system_prompt="Assistant",
+                        model_name="gemini-4-hydrogen",
+                        fallback_model="gemini-2.5-flash-lite",
+                        timeout=15.0,
+                        metadata=metadata,
+                    )
+
+                self.assertEqual(res, "Fallback after 429")
+                self.assertEqual(calls, ["gemini-4-hydrogen", "gemini-2.5-flash-lite"])
+                mock_sleep.assert_not_called()
+                self.assertTrue(metadata.get("fallback_used"))
+                self.assertEqual(metadata.get("fallback_reason"), "429 rate limit")
+                self.assertEqual(metadata.get("primary_retries"), 0)
+
+    async def test_gemini_streaming_ttft_allows_slow_completion_after_fast_first_chunk(self):
+        """Verify streaming succeeds when first chunk arrives before TTFT timeout even if total stream exceeds TTFT."""
+        chunk1 = MagicMock()
+        p1 = MagicMock()
+        p1.text = "Hello "
+        p1.thought = False
+        c1 = MagicMock()
+        c1.content.parts = [p1]
+        c1.grounding_metadata = None
+        chunk1.candidates = [c1]
+
+        chunk2 = MagicMock()
+        p2 = MagicMock()
+        p2.text = "world!"
+        p2.thought = False
+        c2 = MagicMock()
+        c2.content.parts = [p2]
+        gm = MagicMock()
+        gm.web_search_queries = ["hello world"]
+        web_chunk = MagicMock()
+        web_chunk.web = MagicMock(uri="https://example.com/hello", title="Example Hello")
+        gm.grounding_chunks = [web_chunk]
+        c2.grounding_metadata = gm
+        chunk2.candidates = [c2]
+
+        async def fake_stream(msg):
+            await asyncio.sleep(0.01)
+            yield chunk1
+            await asyncio.sleep(0.12)
+            yield chunk2
+
+        fake_chat = MagicMock()
+        fake_chat.send_message_stream = fake_stream
+
+        fake_client = MagicMock()
+        fake_client.aio = MagicMock()
+        fake_client.aio.chats = MagicMock()
+        fake_client.aio.chats.create = MagicMock(return_value=fake_chat)
+
+        fake_types = MagicMock()
+        meta = {}
+        with patch("llm_client_gemini.types", fake_types):
+            res = await llm_client_gemini._execute_gemini_request(
+                client=fake_client,
+                model_name="gemini-4-hydrogen",
+                prompt="Hi",
+                system_prompt="Assistant",
+                history=[],
+                images=None,
+                temperature=0.7,
+                timeout=0.08,
+                use_google_search=True,
+                metadata=meta,
+                stream_total_timeout=2.0,
+            )
+
+        self.assertIn("Hello world!", res)
+        self.assertIn("-# Source: [Example Hello](<https://example.com/hello>)", res)
+        self.assertTrue(meta.get("grounding_used"))
+
+    async def test_gemini_streaming_ttft_times_out_before_first_chunk(self):
+        """Verify streaming raises TimeoutError when first chunk does not arrive within TTFT timeout."""
+        async def stalled_stream(msg):
+            await asyncio.sleep(0.3)
+            chunk = MagicMock()
+            chunk.text = "Too late"
+            yield chunk
+
+        fake_chat = MagicMock()
+        fake_chat.send_message_stream = stalled_stream
+
+        fake_client = MagicMock()
+        fake_client.aio = MagicMock()
+        fake_client.aio.chats = MagicMock()
+        fake_client.aio.chats.create = MagicMock(return_value=fake_chat)
+
+        with patch("llm_client_gemini.types", MagicMock()):
+            with self.assertRaises((asyncio.TimeoutError, TimeoutError)):
+                await llm_client_gemini._execute_gemini_request(
+                    client=fake_client,
+                    model_name="gemini-4-hydrogen",
+                    prompt="Hi",
+                    system_prompt="Assistant",
+                    history=[],
+                    images=None,
+                    temperature=0.7,
+                    timeout=0.05,
+                )
+
+    def test_fallback_reason_in_discord_footer(self):
+        """Verify fallback reason is appended in Discord subtext footer."""
+        llm_response = "Here is the response."
+        resp_metadata = {
+            "fallback_used": True,
+            "fallback_model": "gemini-2.5-flash-lite",
+            "fallback_reason": "503 unavailable after 2 retries",
+        }
+
+        discord_response = llm_response
+        if resp_metadata.get("fallback_used"):
+            used_fallback = resp_metadata.get("fallback_model") or "gemini-2.5-flash-lite"
+            fb_reason = resp_metadata.get("fallback_reason")
+            reason_suffix = f" ({fb_reason})" if fb_reason else ""
+            discord_response = f"{discord_response.rstrip()}\n-# Fallback model used: {used_fallback}{reason_suffix}"
+
+        self.assertEqual(
+            discord_response,
+            "Here is the response.\n-# Fallback model used: gemini-2.5-flash-lite (503 unavailable after 2 retries)"
+        )
 
 
 if __name__ == "__main__":

@@ -1262,6 +1262,8 @@ class LLMBot(commands.Bot):
                         "image_processing_used": bool(images and len(images) > 0),
                         "fallback_used": resp_metadata.get("fallback_used", False),
                         "fallback_model": resp_metadata.get("fallback_model"),
+                        "fallback_reason": resp_metadata.get("fallback_reason"),
+                        "primary_retries": resp_metadata.get("primary_retries", 0),
                         "primary_model": resp_metadata.get("primary_model"),
                         "decision_model": resp_metadata.get("decision_model") or (routing_decision.decision_model_used if routing_decision else self.gemini_decision_model),
                         "decision_provider": resp_metadata.get("decision_provider") or (routing_decision.decision_provider if routing_decision else None),
@@ -1303,7 +1305,9 @@ class LLMBot(commands.Bot):
                     # Append notice if fallback model was used
                     if resp_metadata.get("fallback_used"):
                         used_fallback = resp_metadata.get("fallback_model") or self.gemini_fallback_model
-                        discord_response = f"{discord_response.rstrip()}\n-# Fallback model used: {used_fallback}"
+                        fb_reason = resp_metadata.get("fallback_reason")
+                        reason_suffix = f" ({fb_reason})" if fb_reason else ""
+                        discord_response = f"{discord_response.rstrip()}\n-# Fallback model used: {used_fallback}{reason_suffix}"
 
                     # Determine profile picture and username for current prompt
                     profile = self.get_prompt_profile(current_prompt_name)
@@ -1419,7 +1423,16 @@ async def info_command(interaction: discord.Interaction):
         image_used = "Yes" if info.get("image_processing_used") else "No"
         sys_prompt = info.get("system_prompt", "N/A")
         prompt_name = info.get("prompt_name") or bot.get_prompt_name(sys_prompt)
-        fallback_used_str = "Yes" if info.get("fallback_used") else "No"
+        if info.get("fallback_used"):
+            fb_reason = info.get("fallback_reason")
+            fallback_used_str = f"**Yes** *({fb_reason})*" if fb_reason else "**Yes**"
+        else:
+            p_retries = info.get("primary_retries", 0) or 0
+            if p_retries > 0:
+                unit = "retry" if p_retries == 1 else "retries"
+                fallback_used_str = f"**No** *(recovered after {p_retries} {unit})*"
+            else:
+                fallback_used_str = "**No**"
 
         embed.description = "Information for the **last response generated**:"
         embed.add_field(name="🤖 LLM Provider", value=f"**{provider_name}** (`{provider_val}`)", inline=True)
@@ -1441,8 +1454,8 @@ async def info_command(interaction: discord.Interaction):
         if provider_val == "GEMINI":
             fb_model = info.get("fallback_model") or bot.gemini_fallback_model
             embed.add_field(name="🛡️ Fallback Model", value=f"`{fb_model}`", inline=True)
-            embed.add_field(name="🔄 Fallback Used", value=f"**{fallback_used_str}**", inline=True)
-            embed.add_field(name="⏱️ Timeout", value=f"Primary: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
+            embed.add_field(name="🔄 Fallback Used", value=fallback_used_str, inline=True)
+            embed.add_field(name="⏱️ Timeout", value=f"Primary TTFT: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
 
         prompt_display = sys_prompt if len(sys_prompt) <= 1000 else sys_prompt[:997] + "..."
         embed.add_field(name=f"📝 System Prompt ({prompt_name})", value=f"```{prompt_display}```", inline=False)
@@ -1469,7 +1482,7 @@ async def info_command(interaction: discord.Interaction):
         if provider_val == "GEMINI":
             embed.add_field(name="🛡️ Fallback Model", value=f"`{bot.gemini_fallback_model}`", inline=True)
             embed.add_field(name="🔄 Fallback Used", value="*N/A (No responses yet)*", inline=True)
-            embed.add_field(name="⏱️ Timeout", value=f"Primary: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
+            embed.add_field(name="⏱️ Timeout", value=f"Primary TTFT: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
 
         prompt_display = sys_prompt if len(sys_prompt) <= 1000 else sys_prompt[:997] + "..."
         embed.add_field(name=f"📝 System Prompt ({prompt_name})", value=f"```{prompt_display}```", inline=False)
@@ -1692,9 +1705,9 @@ async def decision_model_command_autocomplete(interaction: discord.Interaction, 
         choices.insert(0, app_commands.Choice(name=f"Custom: {current}", value=current))
     return choices[:25]
 
-@app_commands.command(name="timeout", description="Set the Gemini request timeouts in seconds (Admin only).")
+@app_commands.command(name="timeout", description="Set the Gemini TTFT and fallback request timeouts in seconds (Admin only).")
 @app_commands.describe(
-    seconds="Primary model timeout in seconds (1.0 - 300.0).",
+    seconds="Primary model Time-To-First-Token (TTFT) timeout in seconds (1.0 - 300.0).",
     fallback_seconds="Optional fallback model timeout in seconds (1.0 - 300.0)."
 )
 @app_commands.default_permissions(administrator=True)
@@ -1709,7 +1722,7 @@ async def timeout_command(interaction: discord.Interaction, seconds: float, fall
 
     bot = interaction.client
     bot.gemini_timeout = round(seconds, 1)
-    msg = f"✅ Gemini primary timeout updated to **{bot.gemini_timeout}s**."
+    msg = f"✅ Gemini primary TTFT timeout updated to **{bot.gemini_timeout}s**."
 
     if fallback_seconds is not None:
         if fallback_seconds < 1.0 or fallback_seconds > 300.0:
@@ -1745,7 +1758,7 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="/model [name]", value="Changes the active model name (Admin only).", inline=False)
     embed.add_field(name="/decisionmodel [name]", value=f"Changes the Gemini decision routing model (Admin only). Default: `{DEFAULT_DECISION_MODEL}`.", inline=False)
     embed.add_field(name="/fallbackmodel [name]", value="Changes the Gemini fallback model (Admin only). Default: `gemini-2.5-flash-lite`.", inline=False)
-    embed.add_field(name="/timeout [seconds] [fallback_seconds]", value="Sets the primary and optional fallback Gemini timeouts in seconds (Admin only).", inline=False)
+    embed.add_field(name="/timeout [seconds] [fallback_seconds]", value="Sets the primary TTFT and optional fallback Gemini timeouts in seconds (Admin only).", inline=False)
     embed.add_field(name="/fallbacktimeout [seconds]", value="Sets the fallback Gemini model timeout in seconds (Admin only).", inline=False)
     embed.add_field(name="/temp [0.0 - 2.0]", value="Sets the model temperature between 0.0 and 2.0 (Admin only). Default is 0.7.", inline=False)
     embed.add_field(name="/setprompt [name|custom]", value="Sets the bot's system prompt. This disables random mode.", inline=False)
