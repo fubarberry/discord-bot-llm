@@ -3,7 +3,15 @@ import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands
-from llm_client import get_llm_response
+from llm_client import (
+    get_llm_response,
+    GROUNDING_MODE_OFF,
+    GROUNDING_MODE_WEBSEARCH,
+    GROUNDING_MODE_GOOGLE,
+    normalize_grounding_mode,
+    format_grounding_mode,
+)
+from decision_agent import decide_message_routing, RoutingDecision, DEFAULT_DECISION_MODEL
 import json
 import inspect
 from typing import List, Dict, Optional, Any, Tuple, Set
@@ -234,6 +242,136 @@ async def _extract_images_from_message(msg: discord.Message) -> List[Dict[str, A
 
     return images
 
+
+def _inspect_source_media(
+    attachments: Any,
+    embeds: Any,
+    content: Any
+) -> Dict[str, Any]:
+    """Inspects attachments, embeds, and content URLs without downloading any media."""
+    image_attachments: List[str] = []
+    embed_descriptions: List[str] = []
+    urls: List[str] = []
+    seen_urls: Set[str] = set()
+
+    if isinstance(attachments, (list, tuple)):
+        for att in attachments:
+            if isinstance(att, dict):
+                ct = att.get("content_type") or ""
+                fn = att.get("filename") or ""
+                size = att.get("size") or 0
+            else:
+                ct = getattr(att, "content_type", "")
+                fn = getattr(att, "filename", "")
+                size = getattr(att, "size", 0)
+            ct = ct if isinstance(ct, str) else ""
+            fn = fn if isinstance(fn, str) else ""
+            is_img = ct.startswith("image/") or fn.lower().endswith(SUPPORTED_IMAGE_EXTENSIONS)
+            size_ok = not isinstance(size, (int, float)) or size <= MAX_IMAGE_SIZE
+            if is_img and size_ok:
+                label = fn or "image"
+                if ct:
+                    label = f"{label} ({ct})"
+                image_attachments.append(label)
+
+    if isinstance(embeds, (list, tuple)):
+        for emb in embeds:
+            if isinstance(emb, dict):
+                has_media = any(emb.get(k) for k in ("image", "thumbnail", "video"))
+                title = emb.get("title") or emb.get("type") or "media embed"
+            else:
+                img_obj = getattr(emb, "image", None)
+                thumb_obj = getattr(emb, "thumbnail", None)
+                vid_obj = getattr(emb, "video", None)
+                has_media = any(
+                    isinstance(getattr(obj, "url", None), str) or isinstance(getattr(obj, "proxy_url", None), str)
+                    for obj in (img_obj, thumb_obj, vid_obj)
+                    if obj is not None
+                )
+                title = getattr(emb, "title", None) or getattr(emb, "type", None) or "media embed"
+            if has_media:
+                embed_descriptions.append(str(title) if isinstance(title, str) else "media embed")
+
+    if isinstance(content, str) and content:
+        for raw_u in re.findall(r'https?://[^\s<>"\'`]+', content):
+            clean_u = re.sub(r'[.,;:!?)]+$', '', raw_u)
+            if clean_u and clean_u not in seen_urls:
+                seen_urls.add(clean_u)
+                urls.append(clean_u)
+
+    return {
+        "image_attachments": image_attachments,
+        "embeds": embed_descriptions,
+        "urls": urls,
+    }
+
+
+def _inspect_message_media(msg: Any) -> Dict[str, Any]:
+    """
+    Collects lightweight metadata about potential images/media in a Discord message
+    (attachments, embeds, URLs, and forwarded snapshots) without network downloads.
+    """
+    if msg is None:
+        return {
+            "image_attachments": [],
+            "embeds": [],
+            "urls": [],
+            "snapshot_media": {"has_media": False, "attachments": 0, "embeds": 0, "urls": 0},
+            "has_media": False,
+        }
+
+    direct = _inspect_source_media(
+        attachments=getattr(msg, "attachments", None),
+        embeds=getattr(msg, "embeds", None),
+        content=getattr(msg, "content", None),
+    )
+
+    raw_snaps = getattr(msg, "message_snapshots", None)
+    if not isinstance(raw_snaps, (list, tuple)):
+        raw_snaps = getattr(msg, "snapshots", None)
+    snapshots = raw_snaps if isinstance(raw_snaps, (list, tuple)) else []
+
+    snap_att_count = 0
+    snap_emb_count = 0
+    snap_url_count = 0
+    for snapshot in snapshots:
+        if isinstance(snapshot, dict):
+            inner_msg = snapshot.get("message", snapshot)
+            s_att = inner_msg.get("attachments")
+            s_emb = inner_msg.get("embeds")
+            s_cnt = inner_msg.get("content")
+        else:
+            s_att = getattr(snapshot, "attachments", None)
+            s_emb = getattr(snapshot, "embeds", None)
+            s_cnt = getattr(snapshot, "content", None)
+
+        snap_info = _inspect_source_media(s_att, s_emb, s_cnt)
+        snap_att_count += len(snap_info["image_attachments"])
+        snap_emb_count += len(snap_info["embeds"])
+        snap_url_count += len(snap_info["urls"])
+
+    snap_has_media = (snap_att_count + snap_emb_count + snap_url_count) > 0
+    has_media = bool(
+        direct["image_attachments"]
+        or direct["embeds"]
+        or direct["urls"]
+        or snap_has_media
+    )
+
+    return {
+        "image_attachments": direct["image_attachments"],
+        "embeds": direct["embeds"],
+        "urls": direct["urls"],
+        "snapshot_media": {
+            "has_media": snap_has_media,
+            "attachments": snap_att_count,
+            "embeds": snap_emb_count,
+            "urls": snap_url_count,
+        },
+        "has_media": has_media,
+    }
+
+
 MAX_ROLE_MEMBERS_FOR_PING = 5
 
 
@@ -374,9 +512,16 @@ class LLMBot(commands.Bot):
         self.prompt_name = self.settings.get("prompt_name") or self.get_prompt_name(self.system_prompt)
         self.random_mode = self.settings.get("random_mode", False)
         self.thinking_enabled = self.settings.get("thinking_enabled", False)
-        self.grounding_enabled = self.settings.get("grounding_enabled", False)
+        if "grounding_mode" in self.settings and self.settings["grounding_mode"] is not None:
+            self.grounding_mode = normalize_grounding_mode(self.settings["grounding_mode"])
+        else:
+            self.grounding_mode = normalize_grounding_mode(self.settings.get("grounding_enabled", False))
         self.llm_provider = self.settings.get("llm_provider", os.getenv("LLM_PROVIDER", "LMSTUDIO")).upper()
         self.gemini_model = self.settings.get("gemini_model", os.getenv("GEMINI_MODEL", "gemini-2.0-flash"))
+        self.gemini_decision_model = self.settings.get(
+            "gemini_decision_model",
+            self.settings.get("decision_model", os.getenv("GEMINI_DECISION_MODEL", DEFAULT_DECISION_MODEL))
+        )
         self.gemini_fallback_model = self.settings.get("gemini_fallback_model", self.settings.get("fallback_model", os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite")))
         self.gemini_timeout = float(self.settings.get("gemini_timeout", self.settings.get("timeout", os.getenv("GEMINI_TIMEOUT", 5.0))))
         self.gemini_fallback_timeout = float(self.settings.get("gemini_fallback_timeout", self.settings.get("fallback_timeout", os.getenv("GEMINI_FALLBACK_TIMEOUT", 30.0))))
@@ -388,7 +533,16 @@ class LLMBot(commands.Bot):
         self.last_response_info = None # Information about the last response generated
         
         self.message_history = {}
-        print(f"Bot initialized (Provider: {self.llm_provider}, Model: {self.gemini_model}, Fallback: {self.gemini_fallback_model}, Timeout: {self.gemini_timeout}s, Fallback Timeout: {self.gemini_fallback_timeout}s, Temp: {self.temperature}, Prompt: {self.prompt_name}, Members Intent: {self.enable_members_intent}). Connecting to Discord...")
+        print(f"Bot initialized (Provider: {self.llm_provider}, Model: {self.gemini_model}, Decision: {self.gemini_decision_model}, Fallback: {self.gemini_fallback_model}, Grounding: {self.grounding_mode}, Timeout: {self.gemini_timeout}s, Fallback Timeout: {self.gemini_fallback_timeout}s, Temp: {self.temperature}, Prompt: {self.prompt_name}, Members Intent: {self.enable_members_intent}). Connecting to Discord...")
+
+    @property
+    def grounding_enabled(self) -> bool:
+        """Backwards-compatible boolean view indicating whether any grounding mode is active."""
+        return self.grounding_mode != GROUNDING_MODE_OFF
+
+    @grounding_enabled.setter
+    def grounding_enabled(self, value: Any) -> None:
+        self.grounding_mode = normalize_grounding_mode(value)
 
     def reload_prompts(self):
         """Loads and parses system prompts and profile pictures from prompts.json."""
@@ -770,9 +924,11 @@ class LLMBot(commands.Bot):
             "prompt_name": self.prompt_name,
             "random_mode": self.random_mode,
             "thinking_enabled": self.thinking_enabled,
+            "grounding_mode": self.grounding_mode,
             "grounding_enabled": self.grounding_enabled,
             "llm_provider": self.llm_provider,
             "gemini_model": self.gemini_model,
+            "gemini_decision_model": self.gemini_decision_model,
             "gemini_fallback_model": self.gemini_fallback_model,
             "gemini_timeout": self.gemini_timeout,
             "gemini_fallback_timeout": self.gemini_fallback_timeout,
@@ -825,23 +981,32 @@ class LLMBot(commands.Bot):
         if await self.should_respond(message):
             status_msg = None
             try:
-                has_urls = bool(re.search(r'https?://', message.content))
-                has_snapshots = bool(getattr(message, "message_snapshots", None)) or bool(getattr(message, "snapshots", None))
-                # Send early status reply so the user gets instant visual feedback
-                has_possible_images = bool(message.attachments) or bool(message.reference) or has_urls or has_snapshots
-                if has_possible_images:
-                    status_msg = await message.reply("🖼️ **Processing image(s)...** Please wait, image analysis can take a moment.", mention_author=False)
-                else:
-                    status_msg = await message.reply("⏳ Generating response...", mention_author=False)
-
-                prompt = message.content.replace(f'<@!{self.user.id}>', '').replace(f'<@{self.user.id}>', '')
+                raw_prompt = message.content.replace(f'<@!{self.user.id}>', '').replace(f'<@{self.user.id}>', '')
                 for role in message.role_mentions:
-                    prompt = prompt.replace(f'<@&{role.id}>', '')
-                prompt = prompt.replace('@everyone', '').replace('@here', '').strip()
-                images: List[Dict[str, Any]] = []
+                    raw_prompt = raw_prompt.replace(f'<@&{role.id}>', '')
+                raw_prompt = raw_prompt.replace('@everyone', '').replace('@here', '').strip()
 
-                # Check if the message is a reply
-                if message.reference and message.reference.message_id:
+                curr_media_info = _inspect_message_media(message)
+
+                # Extract any forwarded text caption from current message snapshots
+                raw_curr_snaps = getattr(message, "message_snapshots", None)
+                if not isinstance(raw_curr_snaps, (list, tuple)):
+                    raw_curr_snaps = getattr(message, "snapshots", None)
+                curr_snapshots = raw_curr_snaps if isinstance(raw_curr_snaps, (list, tuple)) else []
+                forwarded_caption = ""
+                if curr_snapshots:
+                    curr_texts = []
+                    for s in curr_snapshots:
+                        c = getattr(s, "content", "") if hasattr(s, "content") else str(s.get("content", ""))
+                        if c and c.strip():
+                            curr_texts.append(c.strip())
+                    forwarded_caption = " ".join(curr_texts)
+
+                # Inspect referenced message metadata (without downloading images yet)
+                referenced_message = None
+                clean_ref_content = ""
+                ref_media_info = _inspect_message_media(None)
+                if message.reference and getattr(message.reference, "message_id", None):
                     ref_type = getattr(message.reference, "type", None)
                     is_forward_ref = (
                         ref_type == 1
@@ -854,89 +1019,169 @@ class LLMBot(commands.Bot):
                             referenced_message = getattr(message.reference, "resolved", None)
                             if not isinstance(referenced_message, discord.Message):
                                 referenced_message = await message.channel.fetch_message(message.reference.message_id)
-                            
-                            # Extract images from the referenced message
-                            ref_images = await _extract_images_from_message(referenced_message)
-                            if ref_images:
-                                images.extend(ref_images)
-                                print(f"Extracted {len(ref_images)} image(s) from referenced message by {referenced_message.author.name}")
 
-                            # Check if referenced message was solely an image or media link
-                            ref_urls = [img.get("source_url") for img in ref_images if img.get("source_url")]
-                            clean_ref_content = referenced_message.content.strip() if referenced_message.content else ""
-                            # Strip footer subtexts from bot responses (e.g., -# System prompt: ... or -# Fallback model used: ...)
-                            clean_ref_content = re.sub(r'(?m)^-#\s*(?:System prompt|Fallback model used):.*$', '', clean_ref_content).strip()
+                            if referenced_message is not None:
+                                ref_media_info = _inspect_message_media(referenced_message)
+                                clean_ref_content = referenced_message.content.strip() if referenced_message.content else ""
+                                # Strip footer subtexts from bot responses (e.g., -# System prompt: ... or -# Fallback model used: ...)
+                                clean_ref_content = re.sub(r'(?m)^-#\s*(?:System prompt|Fallback model used):.*$', '', clean_ref_content).strip()
 
-                            # If referenced message is a forwarded message, its caption/text may be inside its snapshots
-                            if not clean_ref_content:
-                                ref_snapshots = getattr(referenced_message, "message_snapshots", None) or getattr(referenced_message, "snapshots", None) or []
-                                ref_texts = []
-                                for s in ref_snapshots:
-                                    c = getattr(s, "content", "") if hasattr(s, "content") else str(s.get("content", ""))
-                                    if c and c.strip():
-                                        ref_texts.append(c.strip())
-                                clean_ref_content = " ".join(ref_texts)
-
-                            ref_found_urls = re.findall(r'https?://[^\s<>"\'`]+', clean_ref_content)
-                            is_only_media_link = clean_ref_content in ref_urls or (
-                                bool(ref_found_urls) and all(
-                                    re.sub(r'[.,;:!?)]+$', '', w) in ref_urls
-                                    for w in clean_ref_content.split()
-                                )
-                            )
-
-                            if clean_ref_content and not is_only_media_link:
-                                context_str = f"[Context: Replying to a message by {referenced_message.author.name}: \"{clean_ref_content}\"]\n\n"
-                                prompt = context_str + prompt
-                                print(f"Added reply context from {referenced_message.author.name}")
-                            elif ref_images:
-                                context_str = f"[Context: Replying to an image posted by {referenced_message.author.name}]\n\n"
-                                prompt = context_str + prompt
+                                # If referenced message is a forwarded message, its caption/text may be inside its snapshots
+                                if not clean_ref_content:
+                                    raw_ref_snaps = getattr(referenced_message, "message_snapshots", None)
+                                    if not isinstance(raw_ref_snaps, (list, tuple)):
+                                        raw_ref_snaps = getattr(referenced_message, "snapshots", None)
+                                    ref_snapshots = raw_ref_snaps if isinstance(raw_ref_snaps, (list, tuple)) else []
+                                    ref_texts = []
+                                    for s in ref_snapshots:
+                                        c = getattr(s, "content", "") if hasattr(s, "content") else str(s.get("content", ""))
+                                        if c and c.strip():
+                                            ref_texts.append(c.strip())
+                                    clean_ref_content = " ".join(ref_texts)
                         except discord.NotFound:
                             print("Referenced message not found (it might have been deleted).")
+                            referenced_message = None
                         except Exception as e:
                             print(f"Error fetching referenced message: {e}")
+                            referenced_message = None
 
-                # If current message has URLs but no attachments or embeds yet, wait briefly for Discord to unfurl embeds
-                if not message.attachments and not message.embeds and has_urls:
-                    await asyncio.sleep(0.8)
-                    try:
-                        message = await message.channel.fetch_message(message.id)
-                    except Exception as e:
-                        print(f"Could not re-fetch message for embeds: {e}")
+                media_context = {
+                    "has_any_media_candidates": bool(curr_media_info["has_media"] or ref_media_info["has_media"]),
+                    "current_message": curr_media_info,
+                    "referenced_message": ref_media_info,
+                    "has_current_urls": bool(curr_media_info["urls"]),
+                    "prompt_is_empty": not bool(raw_prompt.strip()),
+                }
 
-                # Extract images from current message
-                current_images = await _extract_images_from_message(message)
-                if current_images:
-                    for img in current_images:
-                        if len(images) < MAX_IMAGES:
-                            images.append(img)
-                    print(f"Extracted {len(current_images)} image(s) from current message by {message.author.name}")
+                # Send early status reply so the user gets instant visual feedback
+                early_status = (
+                    "⏳ Analyzing request..."
+                    if (self.grounding_enabled or media_context["has_any_media_candidates"])
+                    else "⏳ Generating response..."
+                )
+                status_msg = await message.reply(early_status, mention_author=False)
 
-                    # If prompt was solely the media URL(s) that were extracted as images, clear it
-                    extracted_urls = {
-                        re.sub(r'[.,;:!?)]+$', '', img.get("source_url", ""))
-                        for img in current_images if img.get("source_url")
-                    }
-                    words = prompt.split()
-                    remaining_words = [w for w in words if re.sub(r'[.,;:!?)]+$', '', w) not in extracted_urls]
-                    if not remaining_words:
-                        prompt = ""
+                if not raw_prompt and not forwarded_caption and not media_context["has_any_media_candidates"]:
+                    await status_msg.edit(content="You mentioned me, but didn't ask anything or provide an image! How can I help?")
+                    return
 
-                # If current message is a forwarded message, check if it contains forwarded text caption
-                curr_snapshots = getattr(message, "message_snapshots", None) or getattr(message, "snapshots", None) or []
-                if curr_snapshots:
-                    curr_texts = []
-                    for s in curr_snapshots:
-                        c = getattr(s, "content", "") if hasattr(s, "content") else str(s.get("content", ""))
-                        if c and c.strip():
-                            curr_texts.append(c.strip())
-                    forwarded_caption = " ".join(curr_texts)
-                    if forwarded_caption:
-                        if prompt:
-                            prompt = f"[Forwarded text: \"{forwarded_caption}\"]\n\n{prompt}"
-                        else:
-                            prompt = f"[Forwarded text: \"{forwarded_caption}\"]\n\nDescribe this image and comment on the forwarded message."
+                # Assemble decision prompt from reply context, forwarded caption, and user prompt
+                decision_prompt = raw_prompt
+                if referenced_message is not None and clean_ref_content:
+                    decision_prompt = (
+                        f"[Context: Replying to a message by {referenced_message.author.name}: \"{clean_ref_content}\"]\n\n"
+                        f"{decision_prompt}"
+                    )
+                if forwarded_caption:
+                    decision_prompt = (
+                        f"[Forwarded text: \"{forwarded_caption}\"]\n\n{decision_prompt}"
+                        if decision_prompt
+                        else f"[Forwarded text: \"{forwarded_caption}\"]"
+                    )
+
+                # Check user's prompt for banned words before calling decision model
+                if decision_prompt and self.contains_banned_word(decision_prompt):
+                    await status_msg.edit(content="I'm sorry, but your message contains inappropriate language and cannot be processed.")
+                    print(f"Rejected prompt from {message.author.name} due to banned word.")
+                    return
+
+                channel_id = message.channel.id
+                if channel_id not in self.message_history:
+                    self.message_history[channel_id] = []
+                history = self.message_history[channel_id]
+
+                routing_decision = await decide_message_routing(
+                    prompt=decision_prompt,
+                    history=history,
+                    media_context=media_context,
+                    allow_web_search=self.grounding_enabled,
+                    decision_model=self.gemini_decision_model,
+                    fallback_model=self.gemini_fallback_model,
+                    active_provider=self.llm_provider,
+                    active_model=self.gemini_model if self.llm_provider == "GEMINI" else None,
+                    timeout=self.gemini_timeout,
+                    fallback_timeout=self.gemini_fallback_timeout,
+                    thinking_enabled=self.thinking_enabled,
+                )
+
+                if routing_decision is not None:
+                    should_process_images = bool(
+                        routing_decision.needs_image_processing and media_context["has_any_media_candidates"]
+                    )
+                    # Safety guard: if user uploaded image attachment(s) with no text, always process images
+                    if not raw_prompt and not forwarded_caption and curr_media_info["image_attachments"]:
+                        should_process_images = True
+                else:
+                    should_process_images = bool(media_context["has_any_media_candidates"])
+
+                images: List[Dict[str, Any]] = []
+                ref_images: List[Dict[str, Any]] = []
+                is_only_media_link = False
+                prompt = raw_prompt
+
+                if should_process_images:
+                    await status_msg.edit(content="🖼️ **Processing image(s)...** Please wait, image analysis can take a moment.")
+
+                    if referenced_message is not None and ref_media_info["has_media"]:
+                        ref_images = await _extract_images_from_message(referenced_message)
+                        if ref_images:
+                            images.extend(ref_images)
+                            print(f"Extracted {len(ref_images)} image(s) from referenced message by {referenced_message.author.name}")
+
+                        ref_urls = [img.get("source_url") for img in ref_images if img.get("source_url")]
+                        ref_found_urls = re.findall(r'https?://[^\s<>"\'`]+', clean_ref_content)
+                        is_only_media_link = clean_ref_content in ref_urls or (
+                            bool(ref_found_urls) and all(
+                                re.sub(r'[.,;:!?)]+$', '', w) in ref_urls
+                                for w in clean_ref_content.split()
+                            )
+                        )
+
+                    # If current message has URLs but no attachments or embeds yet, wait briefly for Discord to unfurl embeds
+                    curr_attachments = getattr(message, "attachments", None)
+                    curr_embeds = getattr(message, "embeds", None)
+                    has_atts = isinstance(curr_attachments, (list, tuple)) and bool(curr_attachments)
+                    has_embs = isinstance(curr_embeds, (list, tuple)) and bool(curr_embeds)
+                    if not has_atts and not has_embs and curr_media_info["urls"]:
+                        await asyncio.sleep(0.8)
+                        try:
+                            message = await message.channel.fetch_message(message.id)
+                        except Exception as e:
+                            print(f"Could not re-fetch message for embeds: {e}")
+
+                    # Extract images from current message
+                    current_images = await _extract_images_from_message(message)
+                    if current_images:
+                        for img in current_images:
+                            if len(images) < MAX_IMAGES:
+                                images.append(img)
+                        print(f"Extracted {len(current_images)} image(s) from current message by {message.author.name}")
+
+                        # If prompt was solely the media URL(s) that were extracted as images, clear it
+                        extracted_urls = {
+                            re.sub(r'[.,;:!?)]+$', '', img.get("source_url", ""))
+                            for img in current_images if img.get("source_url")
+                        }
+                        words = prompt.split()
+                        remaining_words = [w for w in words if re.sub(r'[.,;:!?)]+$', '', w) not in extracted_urls]
+                        if not remaining_words:
+                            prompt = ""
+
+                # Assemble final prompt with reply context and forwarded caption
+                if referenced_message is not None:
+                    if clean_ref_content and not is_only_media_link:
+                        context_str = f"[Context: Replying to a message by {referenced_message.author.name}: \"{clean_ref_content}\"]\n\n"
+                        prompt = context_str + prompt
+                        print(f"Added reply context from {referenced_message.author.name}")
+                    elif ref_images:
+                        context_str = f"[Context: Replying to an image posted by {referenced_message.author.name}]\n\n"
+                        prompt = context_str + prompt
+
+                if forwarded_caption:
+                    if prompt:
+                        prompt = f"[Forwarded text: \"{forwarded_caption}\"]\n\n{prompt}"
+                    else:
+                        prompt = f"[Forwarded text: \"{forwarded_caption}\"]\n\nDescribe this image and comment on the forwarded message."
 
                 if not prompt and not images:
                     await status_msg.edit(content="You mentioned me, but didn't ask anything or provide an image! How can I help?")
@@ -944,17 +1189,17 @@ class LLMBot(commands.Bot):
                 elif not prompt and images:
                     prompt = "Describe this image in detail and tell me what you observe."
 
-                # Check user's prompt for banned words
+                # Check final assembled prompt for banned words
                 if self.contains_banned_word(prompt):
                     await status_msg.edit(content="I'm sorry, but your message contains inappropriate language and cannot be processed.")
                     print(f"Rejected prompt from {message.author.name} due to banned word.")
                     return
 
-                # Update status with image count details if images were detected
+                # Update status with image count details if images were extracted
                 if images:
                     img_text = "image" if len(images) == 1 else f"{len(images)} images"
                     await status_msg.edit(content=f"🖼️ **Analyzing {img_text}...** Please hold on, vision models may take a bit longer to process.")
-                elif has_possible_images:
+                elif not (routing_decision and routing_decision.needs_web_search):
                     await status_msg.edit(content="⏳ Generating response...")
 
                 async def update_status(text: str):
@@ -967,12 +1212,6 @@ class LLMBot(commands.Bot):
                 prompt_log = prompt if len(prompt) <= 100 else f"{prompt[:100]}..."
                 image_log = f" [with {len(images)} image(s)]" if images else ""
                 print(f"Received prompt from {message.author.name}: '{prompt_log}'{image_log}")
-
-                channel_id = message.channel.id
-                if channel_id not in self.message_history:
-                    self.message_history[channel_id] = []
-
-                history = self.message_history[channel_id]
                 
                 current_system_prompt = self.system_prompt
                 current_prompt_name = self.prompt_name
@@ -994,7 +1233,7 @@ class LLMBot(commands.Bot):
                     current_system_prompt,
                     thinking_enabled=self.thinking_enabled,
                     history=history,
-                    grounding=self.grounding_enabled,
+                    grounding=self.grounding_mode,
                     status_callback=update_status,
                     provider=self.llm_provider,
                     model=self.gemini_model if self.llm_provider == "GEMINI" else None,
@@ -1003,7 +1242,8 @@ class LLMBot(commands.Bot):
                     temperature=self.temperature,
                     fallback_model=self.gemini_fallback_model if self.llm_provider == "GEMINI" else None,
                     timeout=self.gemini_timeout if self.llm_provider == "GEMINI" else None,
-                    fallback_timeout=self.gemini_fallback_timeout if self.llm_provider == "GEMINI" else None
+                    fallback_timeout=self.gemini_fallback_timeout if self.llm_provider == "GEMINI" else None,
+                    routing_decision=routing_decision
                 )
 
                 if llm_response:
@@ -1012,6 +1252,8 @@ class LLMBot(commands.Bot):
                         "provider": resp_metadata.get("provider", self.llm_provider),
                         "model": resp_metadata.get("model", self.gemini_model if self.llm_provider == "GEMINI" else "local-model"),
                         "temperature": resp_metadata.get("temperature", self.temperature),
+                        "grounding_mode": self.grounding_mode,
+                        "grounding_resolved_mode": resp_metadata.get("grounding_resolved_mode", self.grounding_mode),
                         "grounding_enabled": self.grounding_enabled,
                         "grounding_used": resp_metadata.get("grounding_used", False),
                         "system_prompt": current_system_prompt,
@@ -1020,7 +1262,12 @@ class LLMBot(commands.Bot):
                         "image_processing_used": bool(images and len(images) > 0),
                         "fallback_used": resp_metadata.get("fallback_used", False),
                         "fallback_model": resp_metadata.get("fallback_model"),
-                        "primary_model": resp_metadata.get("primary_model")
+                        "primary_model": resp_metadata.get("primary_model"),
+                        "decision_model": resp_metadata.get("decision_model") or (routing_decision.decision_model_used if routing_decision else self.gemini_decision_model),
+                        "decision_provider": resp_metadata.get("decision_provider") or (routing_decision.decision_provider if routing_decision else None),
+                        "decision_fallback_used": resp_metadata.get("decision_fallback_used", routing_decision.decision_fallback_used if routing_decision else False),
+                        "decision_web_search": resp_metadata.get("decision_web_search", routing_decision.needs_web_search if routing_decision else None),
+                        "decision_image_processing": resp_metadata.get("decision_image_processing", routing_decision.needs_image_processing if routing_decision else None),
                     }
 
                     # If this is an error reported from the LLM provider, show it directly without saving to history
@@ -1163,7 +1410,10 @@ async def info_command(interaction: discord.Interaction):
         provider_name = "Google Gemini" if provider_val == "GEMINI" else "LM Studio"
         model_val = info.get("model", "N/A")
         temp_val = info.get("temperature", bot.temperature)
-        grounding_on = "Enabled" if info.get("grounding_enabled") else "Disabled"
+        g_mode = normalize_grounding_mode(info.get("grounding_mode", info.get("grounding_enabled", False)))
+        grounding_on = format_grounding_mode(g_mode)
+        if g_mode == GROUNDING_MODE_GOOGLE and info.get("grounding_resolved_mode") == GROUNDING_MODE_WEBSEARCH:
+            grounding_on = f"{grounding_on} *(fallback: Bot Web Search)*"
         grounding_used = "Yes" if info.get("grounding_used") else "No"
         random_on = "Enabled" if info.get("random_mode") else "Disabled"
         image_used = "Yes" if info.get("image_processing_used") else "No"
@@ -1179,6 +1429,15 @@ async def info_command(interaction: discord.Interaction):
         embed.add_field(name="🌍 Grounding Setting", value=f"**{grounding_on}**", inline=True)
         embed.add_field(name="🔍 Grounding Used", value=f"**{grounding_used}**", inline=True)
         embed.add_field(name="🖼️ Image Processing Used", value=f"**{image_used}**", inline=True)
+        dec_model = info.get("decision_model") or bot.gemini_decision_model
+        dec_fb_suffix = " (fallback)" if info.get("decision_fallback_used") else ""
+        embed.add_field(name="🧭 Decision Model", value=f"`{dec_model}`{dec_fb_suffix}", inline=True)
+        dec_ws = info.get("decision_web_search")
+        dec_img = info.get("decision_image_processing")
+        if dec_ws is not None or dec_img is not None:
+            ws_label = "Yes" if dec_ws else "No"
+            img_label = "Yes" if dec_img else "No"
+            embed.add_field(name="🧭 Decision Routing", value=f"Search: **{ws_label}** | Images: **{img_label}**", inline=True)
         if provider_val == "GEMINI":
             fb_model = info.get("fallback_model") or bot.gemini_fallback_model
             embed.add_field(name="🛡️ Fallback Model", value=f"`{fb_model}`", inline=True)
@@ -1193,7 +1452,7 @@ async def info_command(interaction: discord.Interaction):
         provider_name = "Google Gemini" if provider_val == "GEMINI" else "LM Studio"
         model_val = bot.gemini_model if provider_val == "GEMINI" else "local-model"
         temp_val = bot.temperature
-        grounding_on = "Enabled" if bot.grounding_enabled else "Disabled"
+        grounding_on = format_grounding_mode(bot.grounding_mode)
         random_on = "Enabled" if bot.random_mode else "Disabled"
         sys_prompt = bot.system_prompt
         prompt_name = bot.prompt_name or bot.get_prompt_name(sys_prompt)
@@ -1206,6 +1465,7 @@ async def info_command(interaction: discord.Interaction):
         embed.add_field(name="🌍 Grounding Setting", value=f"**{grounding_on}**", inline=True)
         embed.add_field(name="🔍 Grounding Used", value="*N/A (No responses yet)*", inline=True)
         embed.add_field(name="🖼️ Image Processing Used", value="*N/A (No responses yet)*", inline=True)
+        embed.add_field(name="🧭 Decision Model", value=f"`{bot.gemini_decision_model}`", inline=True)
         if provider_val == "GEMINI":
             embed.add_field(name="🛡️ Fallback Model", value=f"`{bot.gemini_fallback_model}`", inline=True)
             embed.add_field(name="🔄 Fallback Used", value="*N/A (No responses yet)*", inline=True)
@@ -1239,21 +1499,28 @@ async def think_command(interaction: discord.Interaction, enabled: bool):
     else:
         await interaction.response.send_message("✅ Thinking mode has been **disabled**.", ephemeral=True)
 
-@app_commands.command(name="grounding", description="Toggle web search grounding (DuckDuckGo + Jina Reader).")
-@app_commands.describe(enabled="Set to 'True' to enable, 'False' to disable.")
-async def grounding_command(interaction: discord.Interaction, enabled: bool):
+@app_commands.command(name="grounding", description="Select the web grounding mode.")
+@app_commands.describe(mode="Choose how the bot accesses web information.")
+@app_commands.choices(mode=[
+    app_commands.Choice(name="Google Built-in Grounding (Gemini)", value=GROUNDING_MODE_GOOGLE),
+    app_commands.Choice(name="Bot Web Search (DuckDuckGo + Jina)", value=GROUNDING_MODE_WEBSEARCH),
+    app_commands.Choice(name="Off (No Web Access)", value=GROUNDING_MODE_OFF),
+])
+async def grounding_command(interaction: discord.Interaction, mode: app_commands.Choice[str]):
     bot = interaction.client
-    bot.grounding_enabled = enabled
+    selected_mode = normalize_grounding_mode(mode.value if hasattr(mode, "value") else mode)
+    bot.grounding_mode = selected_mode
     bot.save_settings()
-    if enabled:
-        await interaction.response.send_message("🌍 Web search grounding has been **enabled**. The bot will search the web when needed.", ephemeral=True)
-    else:
-        await interaction.response.send_message("✅ Web search grounding has been **disabled**.", ephemeral=True)
 
-@app_commands.command(name="websearch", description="Toggle web search grounding (DuckDuckGo + Jina Reader).")
-@app_commands.describe(enabled="Set to 'True' to enable, 'False' to disable.")
-async def websearch_command(interaction: discord.Interaction, enabled: bool):
-    await grounding_command(interaction, enabled)
+    if selected_mode == GROUNDING_MODE_GOOGLE:
+        msg = "🌐 Grounding mode set to **Google Built-in Grounding** (Gemini native Google Search, gated by the decision model)."
+        if bot.llm_provider != "GEMINI":
+            msg += "\nℹ️ *Note: Active provider is `LMSTUDIO`, so requests will automatically fall back to **Bot Web Search (DuckDuckGo + Jina)** until switched to Gemini.*"
+        await interaction.response.send_message(msg, ephemeral=True)
+    elif selected_mode == GROUNDING_MODE_WEBSEARCH:
+        await interaction.response.send_message("🔍 Grounding mode set to **Bot Web Search (DuckDuckGo + Jina)**.", ephemeral=True)
+    else:
+        await interaction.response.send_message("✅ Grounding mode set to **Off (No Web Access)**.", ephemeral=True)
 
 POPULAR_GEMINI_MODELS = [
     "gemini-2.5-flash",
@@ -1395,6 +1662,36 @@ async def fallback_model_command_autocomplete(interaction: discord.Interaction, 
         choices.insert(0, app_commands.Choice(name=f"Custom: {current}", value=current))
     return choices[:25]
 
+@app_commands.command(name="decisionmodel", description="Change the Gemini decision routing model (Admin only).")
+@app_commands.describe(name="Choose a preset model or enter a custom decision model name.")
+@app_commands.default_permissions(administrator=True)
+async def decision_model_command(interaction: discord.Interaction, name: str):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    model_name = name.strip()
+    if not model_name:
+        await interaction.response.send_message(f"Current Gemini decision model: `{bot.gemini_decision_model}`.", ephemeral=True)
+        return
+
+    bot.gemini_decision_model = model_name
+    bot.save_settings()
+    await interaction.response.send_message(f"✅ Decision model updated to **{model_name}**.", ephemeral=True)
+
+@decision_model_command.autocomplete('name')
+async def decision_model_command_autocomplete(interaction: discord.Interaction, current: str) -> List[app_commands.Choice[str]]:
+    candidates = [DEFAULT_DECISION_MODEL] + [m for m in POPULAR_GEMINI_MODELS if m != DEFAULT_DECISION_MODEL]
+    choices = [
+        app_commands.Choice(name=m, value=m)
+        for m in candidates
+        if current.lower() in m.lower()
+    ]
+    if current and not any(c.value == current for c in choices):
+        choices.insert(0, app_commands.Choice(name=f"Custom: {current}", value=current))
+    return choices[:25]
+
 @app_commands.command(name="timeout", description="Set the Gemini request timeouts in seconds (Admin only).")
 @app_commands.describe(
     seconds="Primary model timeout in seconds (1.0 - 300.0).",
@@ -1446,6 +1743,7 @@ async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(title="Bot Commands", description="Here are the available slash commands:", color=discord.Color.green())
     embed.add_field(name="/provider [LM Studio|Gemini]", value="Switches the active LLM provider (Admin only). Alias: `/source`.", inline=False)
     embed.add_field(name="/model [name]", value="Changes the active model name (Admin only).", inline=False)
+    embed.add_field(name="/decisionmodel [name]", value=f"Changes the Gemini decision routing model (Admin only). Default: `{DEFAULT_DECISION_MODEL}`.", inline=False)
     embed.add_field(name="/fallbackmodel [name]", value="Changes the Gemini fallback model (Admin only). Default: `gemini-2.5-flash-lite`.", inline=False)
     embed.add_field(name="/timeout [seconds] [fallback_seconds]", value="Sets the primary and optional fallback Gemini timeouts in seconds (Admin only).", inline=False)
     embed.add_field(name="/fallbacktimeout [seconds]", value="Sets the fallback Gemini model timeout in seconds (Admin only).", inline=False)
@@ -1454,7 +1752,7 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="/info", value="Displays details about the last response generated and active configuration.", inline=False)
     embed.add_field(name="/random [True|False]", value="Toggles using a random prompt for each reply.", inline=False)
     embed.add_field(name="/think [True|False]", value="Toggles whether the bot shows its thought process (LM Studio only).", inline=False)
-    embed.add_field(name="/grounding [True|False]", value="Toggles whether the bot uses web search grounding (DuckDuckGo + Jina Reader).", inline=False)
+    embed.add_field(name="/grounding [mode]", value="Sets web grounding mode: Google Built-in, Bot Web Search (DuckDuckGo + Jina), or Off.", inline=False)
     embed.add_field(name="/listprompts", value="Lists all available preset prompts.", inline=False)
     embed.add_field(name="/reloadprompts", value="Reloads system prompts and profile pictures from prompts.json.", inline=False)
     embed.add_field(name="/clearhistory", value="Clears the conversation history for this channel.", inline=False)
@@ -1477,6 +1775,7 @@ async def setup(bot: commands.Bot):
     bot.tree.add_command(provider_command)
     bot.tree.add_command(source_command)
     bot.tree.add_command(model_command)
+    bot.tree.add_command(decision_model_command)
     bot.tree.add_command(fallback_model_command)
     bot.tree.add_command(timeout_command)
     bot.tree.add_command(fallback_timeout_command)
@@ -1489,7 +1788,6 @@ async def setup(bot: commands.Bot):
     bot.tree.add_command(random_command)
     bot.tree.add_command(think_command)
     bot.tree.add_command(grounding_command)
-    bot.tree.add_command(websearch_command)
     bot.tree.add_command(clear_history)
 
 

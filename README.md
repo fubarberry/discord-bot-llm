@@ -6,7 +6,8 @@ This Discord bot allows you to chat with an AI, powered by either a local model 
 - **Gemini Fallback & Overload Protection**: Automatically switches to a fallback model (defaults to `gemini-2.5-flash-lite`) if the primary model is overloaded (503), unavailable, or exceeds the request timeout, including footer indicators (`-# Fallback model used: ...`).
 - **Configurable Request Timeout**: Built-in timeout prevents indefinite hangs when upstream Gemini services experience peak load.
 - **Image & Vision Processing**: Attach images or reply to messages with images and mention the bot (e.g. `@YourBotName is this real?`). Supported natively with Google Gemini API and via local vision models in LM Studio.
-- **Autonomous Web Search Grounding**: Automatically searches the web via DuckDuckGo and reads pages via Jina Reader when questions need real-time data, with live status progress messages.
+- **Decision Routing Model (`gemini-decision-1`)**: Uses a dedicated Gemini decision model (`gemini-decision-1` by default) to inspect incoming text and lightweight attachment/embed/URL metadata before processing, gating whether web search and/or image extraction/processing are needed (with automatic fallback to `gemini_fallback_model` or the active provider).
+- **Configurable Web Grounding Modes**: Choose between **Google Built-in Grounding** (native Gemini Google Search tool, gated by the decision model and automatically falling back to Bot Web Search when on LM Studio), **Bot Web Search** (autonomous DuckDuckGo search + Jina Reader page fetching and summarization), or **Off** (no web access).
 - **Slash Commands**: Modern and user-friendly `/` commands with autocomplete.
 - **Dynamic Personalities**: Use `/setprompt` to switch the bot's system prompt instantly from a predefined list or with a custom one.
 - **Random Prompt Mode**: Use `/random` to have the bot pick a different personality for each reply.
@@ -145,12 +146,13 @@ Interact with the bot in your Discord server using these slash commands:
 -   `/setprompt <name>`: Changes the bot's personality. Start typing a name, and it will autocomplete with available presets. You can also type your own custom prompt directly.
 -   `/provider <LM Studio|Gemini>`: Switches the active LLM provider (Admin only). Also available as `/source`.
 -   `/model <name>`: Changes the active model name (Admin only, with preset autocomplete for Gemini models).
+-   `/decisionmodel <name>`: Changes the Gemini decision routing model used to decide whether web search or image processing is needed (Admin only, defaults to `gemini-decision-1`).
 -   `/fallbackmodel <name>`: Changes the Gemini fallback model (Admin only, defaults to `gemini-2.5-flash-lite`).
 -   `/timeout <seconds> [fallback_seconds]`: Sets the Gemini primary model timeout (e.g. `5.0` for fast fallback) and optional secondary fallback timeout (Admin only).
 -   `/fallbacktimeout <seconds>`: Sets the Gemini fallback model timeout in seconds (Admin only, defaults to `30.0`).
 -   `/random <True|False>`: Toggles using a random prompt for each reply.
 -   `/think <True|False>`: Toggles whether the bot shows its thought process (LM Studio only).
--   `/grounding <True|False>`: Toggles whether the bot uses web search grounding (DuckDuckGo + Jina Reader). Also available as `/websearch`.
+-   `/grounding <mode>`: Sets the web grounding mode: **Google Built-in Grounding (Gemini)**, **Bot Web Search (DuckDuckGo + Jina)**, or **Off (No Web Access)**.
 -   **Mention the bot**: You can have a conversation with the bot by mentioning it directly (e.g., `@YourBotName What is the capital of France?`) or by pinging an assigned role with less than 5 members (e.g., `@MyAI What is Python?`). Mass mentions like `@everyone` and `@here` are automatically ignored. For large servers (100+ members), set `"enable_members_intent": true` in `settings.json` (and enable Server Members Intent in the Discord Developer Portal) for exact role member counts.
 -   **Image Analysis & Verification**:
     - **Reply to an image**: Reply to any message in the channel containing an image or screenshot, mention the bot, and ask your question (e.g., `@YourBotName is this true?` or `@YourBotName what is this?`).

@@ -5,6 +5,39 @@ from typing import List, Dict, Callable, Awaitable, Optional, Any
 from llm_client_lmstudio import get_llm_response as get_lmstudio_response
 from llm_client_gemini import get_llm_response as get_gemini_response
 from search_agent import run_search_augmented_generation
+from decision_agent import decide_message_routing, get_default_decision_model
+
+GROUNDING_MODE_OFF = "off"
+GROUNDING_MODE_WEBSEARCH = "websearch"
+GROUNDING_MODE_GOOGLE = "google"
+VALID_GROUNDING_MODES = (GROUNDING_MODE_OFF, GROUNDING_MODE_WEBSEARCH, GROUNDING_MODE_GOOGLE)
+
+
+def normalize_grounding_mode(value: Any) -> str:
+    """Normalizes legacy boolean or string grounding settings into 'google', 'websearch', or 'off'."""
+    if isinstance(value, bool):
+        return GROUNDING_MODE_WEBSEARCH if value else GROUNDING_MODE_OFF
+    if value is None:
+        return GROUNDING_MODE_OFF
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in ("google", "native", "builtin", "built-in", "built_in", "model"):
+            return GROUNDING_MODE_GOOGLE
+        if cleaned in ("websearch", "web_search", "search", "agent", "duckduckgo", "ddg", "true", "1", "yes", "on"):
+            return GROUNDING_MODE_WEBSEARCH
+        if cleaned in ("off", "none", "disabled", "false", "0", "no", ""):
+            return GROUNDING_MODE_OFF
+    return GROUNDING_MODE_OFF
+
+
+def format_grounding_mode(mode: Any) -> str:
+    """Returns a human-readable label for a grounding mode."""
+    normalized = normalize_grounding_mode(mode)
+    if normalized == GROUNDING_MODE_GOOGLE:
+        return "Google Built-in Grounding"
+    if normalized == GROUNDING_MODE_WEBSEARCH:
+        return "Bot Web Search (DuckDuckGo + Jina)"
+    return "Off (No Web Access)"
 
 
 def _get_default_provider() -> str:
@@ -110,7 +143,8 @@ async def query_llm(
     fallback_model: Optional[str] = None,
     timeout: Optional[float] = None,
     fallback_timeout: Optional[float] = None,
-    status_callback: Optional[Callable[[str], Awaitable[None]]] = None
+    status_callback: Optional[Callable[[str], Awaitable[None]]] = None,
+    use_google_search: bool = False
 ) -> Optional[str]:
     """
     Sends a request to the configured LLM provider (Gemini or LM Studio).
@@ -136,6 +170,7 @@ async def query_llm(
             prompt,
             system_prompt,
             history,
+            grounding=use_google_search,
             model_name=active_model,
             images=images,
             temperature=active_temperature,
@@ -158,7 +193,7 @@ async def get_llm_response(
     system_prompt: str,
     thinking_enabled: bool = False,
     history: Optional[List[Dict[str, str]]] = None,
-    grounding: bool = False,
+    grounding: Any = False,
     status_callback: Optional[Callable[[str], Awaitable[None]]] = None,
     provider: Optional[str] = None,
     model: Optional[str] = None,
@@ -167,7 +202,10 @@ async def get_llm_response(
     temperature: Optional[float] = None,
     fallback_model: Optional[str] = None,
     timeout: Optional[float] = None,
-    fallback_timeout: Optional[float] = None
+    fallback_timeout: Optional[float] = None,
+    routing_decision: Optional[Any] = None,
+    decision_model: Optional[str] = None,
+    grounding_mode: Optional[str] = None
 ) -> Optional[str]:
     """
     Gets a response from the configured LLM provider, optionally using web search grounding.
@@ -177,7 +215,7 @@ async def get_llm_response(
         system_prompt (str): The system prompt/personality.
         thinking_enabled (bool): Whether to show thinking tags (LM Studio).
         history (List[Dict[str, str]]): Conversation history.
-        grounding (bool): Whether autonomous web search grounding is enabled.
+        grounding (bool | str): Grounding mode ('google', 'websearch', 'off') or legacy bool.
         status_callback: Optional async callback to send progress updates (e.g. to Discord).
         provider (str): Optional override for LLM provider ('GEMINI' or 'LMSTUDIO').
         model (str): Optional override for model name.
@@ -187,6 +225,9 @@ async def get_llm_response(
         fallback_model (Optional[str]): Optional fallback model name for Gemini.
         timeout (Optional[float]): Optional request timeout in seconds for primary Gemini model.
         fallback_timeout (Optional[float]): Optional request timeout in seconds for fallback Gemini model.
+        routing_decision (Optional[Any]): Pre-computed RoutingDecision from decision_agent.
+        decision_model (Optional[str]): Optional decision model name when running routing internally.
+        grounding_mode (Optional[str]): Explicit grounding mode override ('google', 'websearch', or 'off').
 
     Returns:
         Optional[str]: Generated response string or error message.
@@ -198,16 +239,119 @@ async def get_llm_response(
     active_model = model or _get_default_model(active_provider)
     active_temperature = temperature if temperature is not None else _get_default_temperature()
 
+    effective_mode = normalize_grounding_mode(grounding_mode if grounding_mode is not None else grounding)
+    if effective_mode == GROUNDING_MODE_GOOGLE and active_provider != "GEMINI":
+        print(f"Grounding mode 'google' requested while provider is '{active_provider}'; falling back to 'websearch'.")
+        resolved_mode = GROUNDING_MODE_WEBSEARCH
+    else:
+        resolved_mode = effective_mode
+
     if metadata is not None:
         metadata["provider"] = active_provider
         metadata["model"] = active_model or ("gemini-2.0-flash" if active_provider == "GEMINI" else "local-model")
-        metadata["grounding_enabled"] = grounding
+        metadata["grounding_mode"] = effective_mode
+        metadata["grounding_resolved_mode"] = resolved_mode
+        metadata["grounding_enabled"] = effective_mode != GROUNDING_MODE_OFF
         metadata["grounding_used"] = False
         metadata["temperature"] = active_temperature
 
     session_metadata = metadata if metadata is not None else {}
 
-    if grounding:
+    if routing_decision is None and decision_model is not None and resolved_mode != GROUNDING_MODE_OFF:
+        routing_decision = await decide_message_routing(
+            prompt=prompt,
+            history=history,
+            media_context={"has_any_media_candidates": bool(images)},
+            allow_web_search=True,
+            decision_model=decision_model,
+            fallback_model=fallback_model,
+            active_provider=active_provider,
+            active_model=active_model,
+            timeout=timeout,
+            fallback_timeout=fallback_timeout,
+            thinking_enabled=thinking_enabled
+        )
+
+    if routing_decision is not None and metadata is not None:
+        metadata["decision_model"] = getattr(routing_decision, "decision_model_used", None)
+        metadata["decision_provider"] = getattr(routing_decision, "decision_provider", None)
+        metadata["decision_fallback_used"] = bool(getattr(routing_decision, "decision_fallback_used", False))
+        metadata["decision_web_search"] = bool(getattr(routing_decision, "needs_web_search", False))
+        metadata["decision_image_processing"] = bool(getattr(routing_decision, "needs_image_processing", False))
+        metadata["decision_search_query"] = getattr(routing_decision, "search_query", None)
+
+    if resolved_mode == GROUNDING_MODE_GOOGLE:
+        should_use_google = bool(getattr(routing_decision, "needs_web_search", False)) if routing_decision is not None else True
+        if should_use_google:
+            if status_callback:
+                try:
+                    await status_callback("🌐 Searching with Google Grounding...")
+                except Exception as cb_err:
+                    print(f"Error calling status_callback: {cb_err}")
+            return await query_llm(
+                prompt,
+                system_prompt,
+                history=history,
+                thinking_enabled=thinking_enabled,
+                provider=provider,
+                model=model,
+                images=images,
+                metadata=metadata,
+                temperature=active_temperature,
+                fallback_model=fallback_model,
+                timeout=timeout,
+                fallback_timeout=fallback_timeout,
+                status_callback=status_callback,
+                use_google_search=True
+            )
+
+        session_metadata["grounding_used"] = False
+        if status_callback:
+            try:
+                await status_callback("⏳ Generating response...")
+            except Exception as cb_err:
+                print(f"Error calling status_callback: {cb_err}")
+        return await query_llm(
+            prompt,
+            system_prompt,
+            history=history,
+            thinking_enabled=thinking_enabled,
+            provider=provider,
+            model=model,
+            images=images,
+            metadata=metadata,
+            temperature=active_temperature,
+            fallback_model=fallback_model,
+            timeout=timeout,
+            fallback_timeout=fallback_timeout,
+            status_callback=status_callback,
+            use_google_search=False
+        )
+
+    if resolved_mode == GROUNDING_MODE_WEBSEARCH:
+        if routing_decision is not None and not getattr(routing_decision, "needs_web_search", False):
+            session_metadata["grounding_used"] = False
+            if status_callback:
+                try:
+                    await status_callback("⏳ Generating response...")
+                except Exception as cb_err:
+                    print(f"Error calling status_callback: {cb_err}")
+            return await query_llm(
+                prompt,
+                system_prompt,
+                history=history,
+                thinking_enabled=thinking_enabled,
+                provider=provider,
+                model=model,
+                images=images,
+                metadata=metadata,
+                temperature=active_temperature,
+                fallback_model=fallback_model,
+                timeout=timeout,
+                fallback_timeout=fallback_timeout,
+                status_callback=status_callback
+            )
+
         async def _query_helper(
             p: str,
             s: str,
@@ -249,7 +393,8 @@ async def get_llm_response(
             query_llm_fn=_query_helper,
             status_callback=status_callback,
             images=images,
-            metadata=session_metadata
+            metadata=session_metadata,
+            routing_decision=routing_decision
         )
 
     return await query_llm(

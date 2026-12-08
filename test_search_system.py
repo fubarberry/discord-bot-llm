@@ -192,6 +192,7 @@ class TestBotSetupAndSettings(unittest.IsolatedAsyncioTestCase):
     async def test_bot_initialization_and_settings(self):
         bot = LLMBot()
         self.assertIsNotNone(bot)
+        self.assertTrue(hasattr(bot, "grounding_mode"))
         self.assertTrue(hasattr(bot, "grounding_enabled"))
         self.assertTrue(hasattr(bot, "llm_provider"))
         self.assertTrue(hasattr(bot, "gemini_model"))
@@ -207,7 +208,7 @@ class TestBotSetupAndSettings(unittest.IsolatedAsyncioTestCase):
         await setup(bot)
         commands = {cmd.name: cmd for cmd in bot.tree.get_commands()}
         self.assertIn("grounding", commands)
-        self.assertIn("websearch", commands)
+        self.assertNotIn("websearch", commands)
         self.assertIn("provider", commands)
         self.assertIn("source", commands)
         self.assertIn("model", commands)
@@ -257,7 +258,7 @@ class TestBotSetupAndSettings(unittest.IsolatedAsyncioTestCase):
         self.assertIn("`GEMINI`", fields["🤖 LLM Provider"])
         self.assertEqual(fields["🧠 Model"], "`gemini-2.0-flash`")
         self.assertEqual(fields["🌡️ Temperature"], "`0.7`")
-        self.assertEqual(fields["🌍 Grounding Setting"], "**Enabled**")
+        self.assertEqual(fields["🌍 Grounding Setting"], "**Bot Web Search (DuckDuckGo + Jina)**")
         self.assertEqual(fields["🔍 Grounding Used"], "**Yes**")
         self.assertEqual(fields["🎲 Random Mode"], "**Disabled**")
         self.assertEqual(fields["🖼️ Image Processing Used"], "**Yes**")

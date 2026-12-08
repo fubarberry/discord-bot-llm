@@ -1,8 +1,10 @@
 # llm_client_gemini.py
 import os
 import json
+import re
 import asyncio
-from typing import List, Dict, Optional, Any, Callable, Awaitable
+import urllib.parse
+from typing import List, Dict, Optional, Any, Callable, Awaitable, Tuple
 
 try:
     from google import genai
@@ -144,6 +146,69 @@ def _format_fallback_failure(
     )
 
 
+def _extract_google_grounding_sources(response: Any) -> Tuple[bool, List[Dict[str, str]], List[str]]:
+    """
+    Extracts Google Search grounding metadata (queries and source chunks) from a Gemini response.
+    Returns (has_grounding_metadata, sources, queries).
+    """
+    candidates = getattr(response, "candidates", None)
+    if not isinstance(candidates, (list, tuple)) or not candidates:
+        return False, [], []
+
+    grounding_meta = getattr(candidates[0], "grounding_metadata", None)
+    if grounding_meta is None:
+        return False, [], []
+
+    raw_queries = getattr(grounding_meta, "web_search_queries", None)
+    queries: List[str] = []
+    if isinstance(raw_queries, (list, tuple)):
+        for q in raw_queries:
+            if isinstance(q, str) and q.strip():
+                queries.append(q.strip())
+
+    raw_chunks = getattr(grounding_meta, "grounding_chunks", None)
+    sources: List[Dict[str, str]] = []
+    seen_uris = set()
+    if isinstance(raw_chunks, (list, tuple)):
+        for chunk in raw_chunks:
+            web = getattr(chunk, "web", None)
+            if web is None:
+                continue
+            uri = getattr(web, "uri", None)
+            if not isinstance(uri, str) or not uri.strip():
+                continue
+            clean_uri = uri.strip()
+            if clean_uri in seen_uris:
+                continue
+            seen_uris.add(clean_uri)
+
+            raw_title = getattr(web, "title", None)
+            title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else ""
+            if not title:
+                try:
+                    netloc = urllib.parse.urlparse(clean_uri).netloc
+                    title = netloc[4:] if netloc.startswith("www.") else (netloc or "Source")
+                except Exception:
+                    title = "Source"
+
+            sources.append({"title": title, "uri": clean_uri})
+            if len(sources) >= 5:
+                break
+
+    has_meta = isinstance(raw_queries, (list, tuple)) or isinstance(raw_chunks, (list, tuple))
+    return has_meta, sources, queries
+
+
+def _append_google_grounding_citations(text: str, sources: List[Dict[str, str]]) -> str:
+    """Appends Discord subtext source citations when Google grounding sources were returned."""
+    if not text or not sources:
+        return text
+    if re.search(r"^\s*(?:-#\s*)?Source:\s*", text, re.MULTILINE | re.IGNORECASE):
+        return text
+    lines = [f"-# Source: [{s['title']}](<{s['uri']}>)" for s in sources]
+    return text.rstrip() + "\n\n" + "\n".join(lines)
+
+
 async def _execute_gemini_request(
     client: Any,
     model_name: str,
@@ -152,7 +217,9 @@ async def _execute_gemini_request(
     history: List[Dict[str, str]],
     images: Optional[List[Dict[str, Any]]],
     temperature: Optional[float],
-    timeout: Optional[float]
+    timeout: Optional[float],
+    use_google_search: bool = False,
+    metadata: Optional[Dict[str, Any]] = None
 ) -> str:
     """Executes a single Gemini chat request with timeout handling."""
     if not hasattr(client, 'aio'):
@@ -168,12 +235,17 @@ async def _execute_gemini_request(
     print(f"Sending request to Gemini API (Model: {model_name}){image_count_str}...")
 
     temp = 0.7 if temperature is None else temperature
+    config_kwargs: Dict[str, Any] = {
+        "system_instruction": system_prompt,
+        "temperature": temp
+    }
+    if use_google_search:
+        config_kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
+        print("Google Search Grounding: ON")
+
     chat = client.aio.chats.create(
         model=model_name,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            temperature=temp
-        ),
+        config=types.GenerateContentConfig(**config_kwargs),
         history=gemini_history
     )
 
@@ -197,11 +269,11 @@ async def _execute_gemini_request(
         response = await send_coro
 
     print(f"Successfully received response from Gemini API ({model_name}).")
+    result_text: Optional[str] = None
     if response.text:
-        return response.text.strip()
-
-    # Fallback: if response.text is None, iteratively extract any text from the parts
-    if hasattr(response, "candidates") and response.candidates:
+        result_text = response.text.strip()
+    elif hasattr(response, "candidates") and response.candidates:
+        # Fallback: if response.text is None, iteratively extract any text from the parts
         c = response.candidates[0]
         if hasattr(c, "content") and c.content and hasattr(c.content, "parts") and c.content.parts:
             extracted_text = ""
@@ -210,23 +282,37 @@ async def _execute_gemini_request(
                     extracted_text += p.text
 
             if extracted_text.strip():
-                return extracted_text.strip()
+                result_text = extracted_text.strip()
 
-        reason = getattr(c, "finish_reason", "UNKNOWN")
-        part_details = []
-        if hasattr(c, "content") and hasattr(c.content, "parts"):
-            for p in c.content.parts:
-                if hasattr(p, "function_call") and p.function_call:
-                    part_details.append(f"FunctionCall({p.function_call.name})")
-                elif hasattr(p, "executable_code") and p.executable_code:
-                    part_details.append("ExecutableCode")
-                else:
-                    part_details.append(f"Part(model_dump={p.model_dump()})")
-        dump_info = ", ".join(part_details)
-        print(f"Warning: response.text is None for model {model_name}. Finish reason: {reason}. Info: {dump_info}")
-        return f"⚠️ **Gemini Error**: Model returned no text. Finish reason: {reason}."
+        if result_text is None:
+            reason = getattr(c, "finish_reason", "UNKNOWN")
+            part_details = []
+            if hasattr(c, "content") and hasattr(c.content, "parts"):
+                for p in c.content.parts:
+                    if hasattr(p, "function_call") and p.function_call:
+                        part_details.append(f"FunctionCall({p.function_call.name})")
+                    elif hasattr(p, "executable_code") and p.executable_code:
+                        part_details.append("ExecutableCode")
+                    else:
+                        part_details.append(f"Part(model_dump={p.model_dump()})")
+            dump_info = ", ".join(part_details)
+            print(f"Warning: response.text is None for model {model_name}. Finish reason: {reason}. Info: {dump_info}")
+            return f"⚠️ **Gemini Error**: Model returned no text. Finish reason: {reason}."
+    else:
+        return "⚠️ **Gemini Error**: No candidate responses received from the model."
 
-    return "⚠️ **Gemini Error**: No candidate responses received from the model."
+    if use_google_search:
+        has_meta, sources, queries = _extract_google_grounding_sources(response)
+        did_search = bool(queries or sources) if has_meta else True
+        if metadata is not None:
+            metadata["grounding_used"] = did_search
+            metadata["grounding_method"] = "google"
+            if queries:
+                metadata["google_search_queries"] = queries
+        if sources:
+            result_text = _append_google_grounding_citations(result_text, sources)
+
+    return result_text
 
 
 async def get_llm_response(
@@ -287,6 +373,11 @@ async def get_llm_response(
         print(f"Error initializing Gemini client: {e}")
         return f"⚠️ **Gemini Client Error**: {e}"
 
+    extra_exec_kwargs: Dict[str, Any] = {}
+    if grounding:
+        extra_exec_kwargs["use_google_search"] = True
+        extra_exec_kwargs["metadata"] = metadata
+
     if already_fallen_back and active_fallback:
         target_model = metadata.get("fallback_model") or metadata.get("model") or active_fallback
         print(f"Subsequent request step: Using fallback model '{target_model}' directly (Timeout: {active_fallback_timeout}s).")
@@ -299,7 +390,8 @@ async def get_llm_response(
                 history=history,
                 images=images,
                 temperature=temperature,
-                timeout=active_fallback_timeout
+                timeout=active_fallback_timeout,
+                **extra_exec_kwargs
             )
             return res
         except Exception as fallback_exc:
@@ -324,7 +416,8 @@ async def get_llm_response(
             history=history,
             images=images,
             temperature=temperature,
-            timeout=active_timeout
+            timeout=active_timeout,
+            **extra_exec_kwargs
         )
         return res
     except Exception as primary_exc:
@@ -357,7 +450,8 @@ async def get_llm_response(
                     history=history,
                     images=images,
                     temperature=temperature,
-                    timeout=active_fallback_timeout
+                    timeout=active_fallback_timeout,
+                    **extra_exec_kwargs
                 )
 
                 if metadata is not None:

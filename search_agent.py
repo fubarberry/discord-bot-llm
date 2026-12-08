@@ -223,7 +223,8 @@ async def run_search_augmented_generation(
     status_callback: Optional[Callable[[str], Awaitable[None]]] = None,
     max_search_steps: int = 3,
     images: Optional[List[Dict[str, Any]]] = None,
-    metadata: Optional[Dict[str, Any]] = None
+    metadata: Optional[Dict[str, Any]] = None,
+    routing_decision: Optional[Any] = None
 ) -> Optional[str]:
     """
     Orchestrates the decision, web search, web page reading, and response generation.
@@ -259,52 +260,71 @@ async def run_search_augmented_generation(
 
     decision_input = f"{recent_history_context}User prompt: {prompt}"
 
-    if images:
-        img_desc = "image" if len(images) == 1 else f"{len(images)} images"
-        await _safe_update_status(status_callback, f"🖼️ Inspecting {img_desc} content...")
-
-        decision_system = (
-            "You are an AI assistant analyzing an image provided by the user.\n"
-            "Examine the image carefully (including any visible text, headlines, claims, people, or data).\n"
-            "Determine whether answering the user's prompt requires verifying claims or events with an external web search:\n"
-            "- If NO web search is needed (e.g. describing the image, reading its text, identifying objects/animals/scenes, "
-            "math/logic problems, general conversation, or the image itself provides all needed information), respond strictly with:\n"
-            "NO_SEARCH\n"
-            "- If web search IS needed (e.g. verifying whether a news headline, social media post, rumor, or claim shown in the image is true, "
-            "or looking up recent real-world events referenced in the image), respond strictly with:\n"
-            "SEARCH: <specific search query based on the claims/text extracted from the image>\n"
-            "Do not provide any extra explanation, only NO_SEARCH or SEARCH: <query>."
-        )
-        decision_result = await _invoke_query_llm(decision_input, decision_system, [], images)
-    else:
-        await _safe_update_status(status_callback, "🔍 Checking if web search is needed...")
-
-        decision_system = (
-            "You are an AI decision router. Determine if answering the user's prompt requires "
-            "real-time information, current events, recent data, or external web search.\n"
-            "- If NO web search is needed (e.g. general knowledge, greetings, coding, math, "
-            "creative writing, conversational replies), respond strictly with:\n"
-            "NO_SEARCH\n"
-            "- If web search IS needed (e.g. current events, recent news, live scores, weather, "
-            "specifications of recently released products, or explicit user request to search), respond strictly with:\n"
-            "SEARCH: <concise search query>\n"
-            "Do not provide any explanation, only NO_SEARCH or SEARCH: <query>."
-        )
-        decision_result = await _invoke_query_llm(decision_input, decision_system, [])
-
-    if decision_result and decision_result.startswith("⚠️"):
-        return decision_result
-
     initial_query = None
-    if decision_result:
-        clean_decision = decision_result.strip()
-        if "NO_SEARCH" in clean_decision.upper() and not clean_decision.upper().startswith("SEARCH:"):
-            initial_query = None
+    skip_step1 = False
+
+    if routing_decision is not None:
+        if not getattr(routing_decision, "needs_web_search", False):
+            print("Decision: No web search needed. Proceeding to standard generation.")
+            if metadata is not None:
+                metadata["grounding_used"] = False
+            await _safe_update_status(status_callback, "⏳ Generating response...")
+            return await _invoke_query_llm(prompt, system_prompt, history, images)
+
+        precomputed_query = getattr(routing_decision, "search_query", None)
+        if precomputed_query:
+            initial_query = str(precomputed_query).strip()
+            skip_step1 = bool(initial_query)
+        elif not images:
+            initial_query = prompt
+            skip_step1 = True
+
+    if not skip_step1:
+        if images:
+            img_desc = "image" if len(images) == 1 else f"{len(images)} images"
+            await _safe_update_status(status_callback, f"🖼️ Inspecting {img_desc} content...")
+
+            decision_system = (
+                "You are an AI assistant analyzing an image provided by the user.\n"
+                "Examine the image carefully (including any visible text, headlines, claims, people, or data).\n"
+                "Determine whether answering the user's prompt requires verifying claims or events with an external web search:\n"
+                "- If NO web search is needed (e.g. describing the image, reading its text, identifying objects/animals/scenes, "
+                "math/logic problems, general conversation, or the image itself provides all needed information), respond strictly with:\n"
+                "NO_SEARCH\n"
+                "- If web search IS needed (e.g. verifying whether a news headline, social media post, rumor, or claim shown in the image is true, "
+                "or looking up recent real-world events referenced in the image), respond strictly with:\n"
+                "SEARCH: <specific search query based on the claims/text extracted from the image>\n"
+                "Do not provide any extra explanation, only NO_SEARCH or SEARCH: <query>."
+            )
+            decision_result = await _invoke_query_llm(decision_input, decision_system, [], images)
         else:
-            initial_query = _parse_search_query(clean_decision)
-            if not initial_query and "SEARCH" in clean_decision.upper():
-                # For text prompts, fallback to prompt if SEARCH keyword was outputted without format
-                initial_query = prompt if not images else None
+            await _safe_update_status(status_callback, "🔍 Checking if web search is needed...")
+
+            decision_system = (
+                "You are an AI decision router. Determine if answering the user's prompt requires "
+                "real-time information, current events, recent data, or external web search.\n"
+                "- If NO web search is needed (e.g. general knowledge, greetings, coding, math, "
+                "creative writing, conversational replies), respond strictly with:\n"
+                "NO_SEARCH\n"
+                "- If web search IS needed (e.g. current events, recent news, live scores, weather, "
+                "specifications of recently released products, or explicit user request to search), respond strictly with:\n"
+                "SEARCH: <concise search query>\n"
+                "Do not provide any explanation, only NO_SEARCH or SEARCH: <query>."
+            )
+            decision_result = await _invoke_query_llm(decision_input, decision_system, [])
+
+        if decision_result and decision_result.startswith("⚠️"):
+            return decision_result
+
+        if decision_result:
+            clean_decision = decision_result.strip()
+            if "NO_SEARCH" in clean_decision.upper() and not clean_decision.upper().startswith("SEARCH:"):
+                initial_query = None
+            else:
+                initial_query = _parse_search_query(clean_decision)
+                if not initial_query and "SEARCH" in clean_decision.upper():
+                    # For text prompts, fallback to prompt if SEARCH keyword was outputted without format
+                    initial_query = prompt if not images else None
 
     # If no search is needed, generate standard response immediately
     if not initial_query:

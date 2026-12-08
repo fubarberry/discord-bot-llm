@@ -90,8 +90,9 @@ class TestImageSupport(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(images[0]["data"], TINY_PNG)
 
     async def test_bot_on_message_image_feedback(self):
-        """Verify on_message sends instant image feedback message and edits status."""
+        """Verify on_message sends image processing and analyzing status edits when decision model enables images."""
         from bot import LLMBot
+        from decision_agent import RoutingDecision
         from unittest.mock import PropertyMock
 
         bot = LLMBot()
@@ -121,17 +122,19 @@ class TestImageSupport(unittest.IsolatedAsyncioTestCase):
         mock_msg.channel.id = 999
         mock_msg.reply = AsyncMock(return_value=status_msg)
 
+        decision = RoutingDecision(needs_web_search=False, needs_image_processing=True)
+
         with patch.object(LLMBot, 'user', new_callable=PropertyMock, return_value=mock_user):
-            with patch("bot.get_llm_response", new=AsyncMock(return_value="A red square.")):
-                await bot.on_message(mock_msg)
+            with patch("bot.decide_message_routing", new=AsyncMock(return_value=decision)):
+                with patch("bot.get_llm_response", new=AsyncMock(return_value="A red square.")):
+                    await bot.on_message(mock_msg)
 
-        # 1. Verify initial reply was sent immediately with image processing message
+        # 1. Verify initial reply was sent immediately
         mock_msg.reply.assert_called_once()
-        initial_status_call = mock_msg.reply.call_args[0][0]
-        self.assertIn("Processing image", initial_status_call)
 
-        # 2. Verify status was edited to analyzing
+        # 2. Verify status was edited to processing image and analyzing image
         edit_calls = [call[1].get("content") or call[0][0] for call in status_msg.edit.call_args_list]
+        self.assertTrue(any("Processing image" in str(c) for c in edit_calls))
         self.assertTrue(any("Analyzing image" in str(c) for c in edit_calls))
 
         # 3. Verify final response was edited into status_msg
@@ -346,10 +349,14 @@ class TestImageSupport(unittest.IsolatedAsyncioTestCase):
 
         img_data = {"data": TINY_PNG, "mime_type": "image/jpeg", "filename": "embed_image", "source_url": test_url}
 
+        from decision_agent import RoutingDecision
+        decision = RoutingDecision(needs_web_search=False, needs_image_processing=True)
+
         with patch.object(LLMBot, 'user', new_callable=PropertyMock, return_value=mock_user):
-            with patch("bot._extract_images_from_message", new=AsyncMock(return_value=[img_data])):
-                with patch("bot.get_llm_response", new=AsyncMock(return_value="Detailed visual description.")) as mock_llm:
-                    await bot.on_message(mock_msg)
+            with patch("bot.decide_message_routing", new=AsyncMock(return_value=decision)):
+                with patch("bot._extract_images_from_message", new=AsyncMock(return_value=[img_data])):
+                    with patch("bot.get_llm_response", new=AsyncMock(return_value="Detailed visual description.")) as mock_llm:
+                        await bot.on_message(mock_msg)
 
         mock_llm.assert_called_once()
         call_prompt = mock_llm.call_args[0][0]
@@ -482,9 +489,13 @@ class TestImageSupport(unittest.IsolatedAsyncioTestCase):
         mock_msg.channel.fetch_message = AsyncMock()
         mock_msg.reply = AsyncMock(return_value=status_msg)
 
+        from decision_agent import RoutingDecision
+        decision = RoutingDecision(needs_web_search=False, needs_image_processing=True)
+
         with patch.object(LLMBot, 'user', new_callable=PropertyMock, return_value=mock_user):
-            with patch("bot.get_llm_response", new=AsyncMock(return_value="Yes, it's a real bird.")) as mock_llm:
-                await bot.on_message(mock_msg)
+            with patch("bot.decide_message_routing", new=AsyncMock(return_value=decision)):
+                with patch("bot.get_llm_response", new=AsyncMock(return_value="Yes, it's a real bird.")) as mock_llm:
+                    await bot.on_message(mock_msg)
 
         # Should NOT call fetch_message because reference is a forward, not a channel reply
         mock_msg.channel.fetch_message.assert_not_called()
@@ -549,9 +560,13 @@ class TestImageSupport(unittest.IsolatedAsyncioTestCase):
         mock_msg.channel.fetch_message = AsyncMock(return_value=referenced_msg)
         mock_msg.reply = AsyncMock(return_value=status_msg)
 
+        from decision_agent import RoutingDecision
+        decision = RoutingDecision(needs_web_search=False, needs_image_processing=True)
+
         with patch.object(LLMBot, 'user', new_callable=PropertyMock, return_value=mock_user):
-            with patch("bot.get_llm_response", new=AsyncMock(return_value="It looks like a Porsche prototype.")) as mock_llm:
-                await bot.on_message(mock_msg)
+            with patch("bot.decide_message_routing", new=AsyncMock(return_value=decision)):
+                with patch("bot.get_llm_response", new=AsyncMock(return_value="It looks like a Porsche prototype.")) as mock_llm:
+                    await bot.on_message(mock_msg)
 
         mock_msg.channel.fetch_message.assert_called_once_with(55555)
         mock_llm.assert_called_once()

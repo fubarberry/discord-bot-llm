@@ -1,0 +1,968 @@
+# test_decision_model.py
+import asyncio
+import os
+import sys
+import types
+import unittest
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+
+# Install lightweight stdlib-only stubs for optional third-party packages if not installed
+try:
+    import discord  # noqa: F401
+except ImportError:
+    discord_mod = types.ModuleType("discord")
+    ext_mod = types.ModuleType("discord.ext")
+    commands_mod = types.ModuleType("discord.ext.commands")
+    app_commands_mod = types.ModuleType("discord.app_commands")
+
+    class _FakeIntents:
+        def __init__(self):
+            self.messages = False
+            self.message_content = False
+            self.guilds = False
+            self.members = False
+
+        @classmethod
+        def default(cls):
+            return cls()
+
+    class _FakeColor:
+        @staticmethod
+        def blue():
+            return 0x3498DB
+
+        @staticmethod
+        def green():
+            return 0x2ECC71
+
+    class _FakeField:
+        def __init__(self, name, value, inline=False):
+            self.name = name
+            self.value = value
+            self.inline = inline
+
+    class _FakeEmbed:
+        def __init__(self, title="", description="", color=None):
+            self.title = title
+            self.description = description
+            self.color = color
+            self.fields = []
+
+        def add_field(self, name, value, inline=False):
+            self.fields.append(_FakeField(name, value, inline))
+
+    class _FakeMessage:
+        message_snapshots = []
+
+        def _update(self, data):
+            pass
+
+    class _FakeCommandTree:
+        def __init__(self):
+            self._commands = []
+
+        def add_command(self, cmd):
+            self._commands.append(cmd)
+
+        def get_commands(self):
+            return list(self._commands)
+
+        async def sync(self):
+            return []
+
+    class _FakeBot:
+        def __init__(self, command_prefix="!", intents=None):
+            self.command_prefix = command_prefix
+            self.intents = intents or _FakeIntents.default()
+            self.tree = _FakeCommandTree()
+            self._user = None
+
+        @property
+        def user(self):
+            return self._user
+
+    class _FakeAppCommand:
+        def __init__(self, callback, name, description=""):
+            self.callback = callback
+            self.name = name
+            self.description = description
+            self.default_permissions = None
+
+        def autocomplete(self, param_name):
+            def _dec(fn):
+                return fn
+            return _dec
+
+    def _command(name, description=""):
+        def _dec(fn):
+            return _FakeAppCommand(fn, name=name, description=description)
+        return _dec
+
+    def _passthrough(*args, **kwargs):
+        def _dec(fn_or_cmd):
+            if args and isinstance(fn_or_cmd, _FakeAppCommand) and "administrator" in kwargs:
+                perms = MagicMock()
+                perms.administrator = kwargs["administrator"]
+                fn_or_cmd.default_permissions = perms
+            return fn_or_cmd
+        return _dec
+
+    def _default_permissions(**kwargs):
+        def _dec(fn_or_cmd):
+            perms = MagicMock()
+            perms.administrator = kwargs.get("administrator", False)
+            fn_or_cmd.default_permissions = perms
+            return fn_or_cmd
+        return _dec
+
+    class _FakeChoice:
+        def __init__(self, name, value):
+            self.name = name
+            self.value = value
+
+        def __class_getitem__(cls, item):
+            return cls
+
+    class _FakeNotFound(Exception):
+        pass
+
+    class _FakeHTTPException(Exception):
+        pass
+
+    discord_mod.Intents = _FakeIntents
+    discord_mod.Color = _FakeColor
+    discord_mod.Embed = _FakeEmbed
+    discord_mod.Message = _FakeMessage
+    discord_mod.Interaction = MagicMock
+    discord_mod.Thread = type("Thread", (), {})
+    discord_mod.Webhook = type("Webhook", (), {})
+    discord_mod.NotFound = _FakeNotFound
+    discord_mod.HTTPException = _FakeHTTPException
+    discord_mod.abc = MagicMock()
+    discord_mod.app_commands = app_commands_mod
+    discord_mod.ext = ext_mod
+
+    commands_mod.Bot = _FakeBot
+    ext_mod.commands = commands_mod
+
+    app_commands_mod.command = _command
+    app_commands_mod.describe = _passthrough
+    app_commands_mod.choices = _passthrough
+    app_commands_mod.default_permissions = _default_permissions
+    app_commands_mod.Choice = _FakeChoice
+
+    sys.modules["discord"] = discord_mod
+    sys.modules["discord.ext"] = ext_mod
+    sys.modules["discord.ext.commands"] = commands_mod
+    sys.modules["discord.app_commands"] = app_commands_mod
+
+for mod in [
+    "aiohttp", "google", "google.genai", "google.genai.types", "dotenv",
+    "ddgs", "duckduckgo_search"
+]:
+    if mod not in sys.modules:
+        try:
+            __import__(mod)
+        except ImportError:
+            sys.modules[mod] = MagicMock()
+
+import decision_agent
+from decision_agent import (
+    DEFAULT_DECISION_MODEL,
+    RoutingDecision,
+    decide_message_routing,
+    format_media_context_summary,
+    parse_routing_decision,
+)
+import llm_client
+from llm_client import (
+    GROUNDING_MODE_GOOGLE,
+    GROUNDING_MODE_OFF,
+    GROUNDING_MODE_WEBSEARCH,
+    format_grounding_mode,
+    normalize_grounding_mode,
+)
+import llm_client_gemini
+from search_agent import run_search_augmented_generation
+import bot as bot_module
+from bot import LLMBot, decision_model_command, grounding_command, info_command, setup
+
+
+class TestDecisionParsingAndFormatting(unittest.TestCase):
+
+    def test_parse_valid_json(self):
+        raw = '{"web_search": true, "search_query": "latest nvidia gpu specs", "image_processing": false}'
+        d = parse_routing_decision(raw, allow_web_search=True, has_media=True)
+        self.assertTrue(d.needs_web_search)
+        self.assertEqual(d.search_query, "latest nvidia gpu specs")
+        self.assertFalse(d.needs_image_processing)
+
+    def test_parse_markdown_fenced_json_and_null_string(self):
+        raw = '```json\n{"web_search": true, "search_query": "null", "image_processing": true}\n```'
+        d = parse_routing_decision(raw, allow_web_search=True, has_media=True)
+        self.assertTrue(d.needs_web_search)
+        self.assertIsNone(d.search_query)
+        self.assertTrue(d.needs_image_processing)
+
+    def test_parse_aliases_and_invariants(self):
+        raw = '{"needs_web_search": "true", "query": "weather in Austin", "vision": "yes"}'
+        # When allow_web_search=False and has_media=False, both must be clamped to False
+        d = parse_routing_decision(raw, allow_web_search=False, has_media=False)
+        self.assertFalse(d.needs_web_search)
+        self.assertIsNone(d.search_query)
+        self.assertFalse(d.needs_image_processing)
+
+    def test_parse_regex_fallback(self):
+        raw = "SEARCH: current bitcoin price\nIMAGE_PROCESSING: false"
+        d = parse_routing_decision(raw, allow_web_search=True, has_media=True)
+        self.assertTrue(d.needs_web_search)
+        self.assertEqual(d.search_query, "current bitcoin price")
+        self.assertFalse(d.needs_image_processing)
+
+        # Unparseable output should safely preserve image processing if media exists
+        d2 = parse_routing_decision("gibberish response", allow_web_search=True, has_media=True)
+        self.assertFalse(d2.needs_web_search)
+        self.assertTrue(d2.needs_image_processing)
+
+    def test_format_media_context_summary(self):
+        summary = format_media_context_summary({
+            "has_any_media_candidates": True,
+            "current_message": {
+                "image_attachments": ["photo.png (image/png)"],
+                "embeds": [],
+                "urls": [],
+                "snapshot_media": {"has_media": False, "attachments": 0, "embeds": 0, "urls": 0},
+            },
+            "referenced_message": {
+                "image_attachments": [],
+                "embeds": ["News Preview"],
+                "urls": ["https://example.com/news"],
+                "snapshot_media": {"has_media": False, "attachments": 0, "embeds": 0, "urls": 0},
+            },
+            "prompt_is_empty": False,
+        })
+        self.assertIn("photo.png (image/png)", summary)
+        self.assertIn("News Preview", summary)
+        self.assertIn("https://example.com/news", summary)
+
+
+class TestDecideMessageRouting(unittest.IsolatedAsyncioTestCase):
+
+    async def test_uses_gemini_decision_1_even_when_active_provider_is_lmstudio(self):
+        captured_calls = []
+
+        async def mock_gemini(**kwargs):
+            captured_calls.append(kwargs)
+            return '{"web_search": true, "search_query": "python 3.14 release date", "image_processing": false}'
+
+        async def mock_lmstudio(**kwargs):
+            raise AssertionError("LM Studio should not be called when Gemini succeeds")
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
+            decision = await decide_message_routing(
+                prompt="When was Python 3.14 released?",
+                history=[],
+                media_context={"has_any_media_candidates": False},
+                allow_web_search=True,
+                decision_model="gemini-decision-1",
+                fallback_model="gemini-2.5-flash-lite",
+                active_provider="LMSTUDIO",
+                active_model="local-model",
+                timeout=5.0,
+                fallback_timeout=20.0,
+                query_gemini_fn=mock_gemini,
+                query_lmstudio_fn=mock_lmstudio,
+            )
+
+        self.assertIsNotNone(decision)
+        self.assertEqual(len(captured_calls), 1)
+        self.assertEqual(captured_calls[0]["model_name"], "gemini-decision-1")
+        self.assertEqual(captured_calls[0]["temperature"], 0.0)
+        self.assertEqual(captured_calls[0]["fallback_model"], "gemini-2.5-flash-lite")
+        self.assertTrue(decision.needs_web_search)
+        self.assertEqual(decision.search_query, "python 3.14 release date")
+        self.assertFalse(decision.needs_image_processing)
+        self.assertEqual(decision.decision_provider, "GEMINI")
+        self.assertEqual(decision.decision_model_used, "gemini-decision-1")
+        self.assertFalse(decision.decision_fallback_used)
+
+    async def test_falls_back_to_gemini_fallback_model_on_404_error(self):
+        models_called = []
+
+        async def mock_gemini(**kwargs):
+            models_called.append(kwargs["model_name"])
+            if kwargs["model_name"] == "gemini-decision-1":
+                return "⚠️ **Gemini API Error (Model Not Found)**: Model 'gemini-decision-1' was not found."
+            return '{"web_search": false, "search_query": null, "image_processing": true}'
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
+            decision = await decide_message_routing(
+                prompt="Describe this screenshot",
+                media_context={"has_any_media_candidates": True},
+                allow_web_search=True,
+                decision_model="gemini-decision-1",
+                fallback_model="gemini-2.5-flash-lite",
+                active_provider="GEMINI",
+                query_gemini_fn=mock_gemini,
+            )
+
+        self.assertIsNotNone(decision)
+        self.assertEqual(models_called, ["gemini-decision-1", "gemini-2.5-flash-lite"])
+        self.assertFalse(decision.needs_web_search)
+        self.assertTrue(decision.needs_image_processing)
+        self.assertEqual(decision.decision_model_used, "gemini-2.5-flash-lite")
+        self.assertTrue(decision.decision_fallback_used)
+
+    async def test_falls_back_to_lmstudio_when_no_gemini_api_key(self):
+        lms_calls = []
+
+        async def mock_lmstudio(**kwargs):
+            lms_calls.append(kwargs)
+            return '{"web_search": true, "search_query": "weather in seattle", "image_processing": false}'
+
+        env_without_key = {k: v for k, v in os.environ.items() if k != "GEMINI_API_KEY"}
+        with patch.dict(os.environ, env_without_key, clear=True):
+            decision = await decide_message_routing(
+                prompt="What's the weather in Seattle?",
+                media_context={"has_any_media_candidates": False},
+                allow_web_search=True,
+                decision_model="gemini-decision-1",
+                fallback_model="gemini-2.5-flash-lite",
+                active_provider="LMSTUDIO",
+                active_model="my-local-model",
+                query_lmstudio_fn=mock_lmstudio,
+            )
+
+        self.assertIsNotNone(decision)
+        self.assertEqual(len(lms_calls), 1)
+        self.assertEqual(lms_calls[0]["temperature"], 0.0)
+        self.assertFalse(lms_calls[0]["thinking_enabled"])
+        self.assertEqual(decision.decision_provider, "LMSTUDIO")
+        self.assertEqual(decision.decision_model_used, "my-local-model")
+        self.assertTrue(decision.decision_fallback_used)
+        self.assertTrue(decision.needs_web_search)
+        self.assertEqual(decision.search_query, "weather in seattle")
+
+    async def test_short_circuits_when_no_web_search_and_no_media(self):
+        called = False
+
+        async def mock_gemini(**kwargs):
+            nonlocal called
+            called = True
+            return "{}"
+
+        decision = await decide_message_routing(
+            prompt="Tell me a joke",
+            media_context={"has_any_media_candidates": False},
+            allow_web_search=False,
+            query_gemini_fn=mock_gemini,
+        )
+
+        self.assertFalse(called)
+        self.assertIsNotNone(decision)
+        self.assertFalse(decision.needs_web_search)
+        self.assertFalse(decision.needs_image_processing)
+
+    async def test_returns_none_when_all_providers_fail(self):
+        async def failing_gemini(**kwargs):
+            return "⚠️ **Gemini API Error**: Unavailable"
+
+        async def failing_lmstudio(**kwargs):
+            return "⚠️ **LM Studio Connection Error**: Refused"
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
+            decision = await decide_message_routing(
+                prompt="Hello?",
+                media_context={"has_any_media_candidates": True},
+                allow_web_search=True,
+                decision_model="gemini-decision-1",
+                fallback_model="gemini-2.5-flash-lite",
+                active_provider="LMSTUDIO",
+                query_gemini_fn=failing_gemini,
+                query_lmstudio_fn=failing_lmstudio,
+            )
+
+        self.assertIsNone(decision)
+
+
+class TestSearchAgentAndLLMClientIntegration(unittest.IsolatedAsyncioTestCase):
+
+    async def test_search_agent_skips_step1_when_routing_decision_has_query(self):
+        llm_calls = []
+
+        async def mock_query_llm(p, s, h=None, imgs=None):
+            llm_calls.append((p, s))
+            if "research assistant gathering information" in s:
+                return "READY"
+            return "Synthesized answer with pre-decided search."
+
+        decision = RoutingDecision(
+            needs_web_search=True,
+            search_query="latest python 3.14 features",
+            needs_image_processing=False,
+            decision_model_used="gemini-decision-1",
+            decision_provider="GEMINI",
+        )
+
+        fake_results = [
+            {"title": "Python 3.14", "href": "https://docs.python.org/3.14/", "body": "New features."}
+        ]
+        with patch("search_agent.search_duckduckgo", new=AsyncMock(return_value=fake_results)) as mock_ddg:
+            res = await run_search_augmented_generation(
+                prompt="What is new in Python 3.14?",
+                system_prompt="You are helpful.",
+                history=[],
+                query_llm_fn=mock_query_llm,
+                max_search_steps=2,
+                routing_decision=decision,
+            )
+
+        mock_ddg.assert_called_once_with("latest python 3.14 features", max_results=5)
+        # No "AI decision router" call was made to the main LLM
+        self.assertFalse(any("AI decision router" in s for _, s in llm_calls))
+        self.assertIn("Synthesized answer", res)
+
+    async def test_search_agent_inspects_image_when_web_search_true_but_query_none(self):
+        llm_calls = []
+
+        async def mock_query_llm(p, s, h=None, imgs=None):
+            llm_calls.append((p, s, imgs))
+            if "analyzing an image provided by the user" in s.lower():
+                return "SEARCH: NASA confirms water on Mars"
+            if "research assistant gathering information" in s:
+                return "READY"
+            return "Fact check: NASA did confirm evidence of liquid water."
+
+        decision = RoutingDecision(
+            needs_web_search=True,
+            search_query=None,
+            needs_image_processing=True,
+            decision_model_used="gemini-decision-1",
+            decision_provider="GEMINI",
+        )
+        imgs = [{"data": b"fakeimg", "mime_type": "image/png"}]
+        fake_results = [{"title": "NASA", "href": "https://nasa.gov/mars", "body": "Water confirmed."}]
+
+        with patch("search_agent.search_duckduckgo", new=AsyncMock(return_value=fake_results)) as mock_ddg:
+            res = await run_search_augmented_generation(
+                prompt="is this real?",
+                system_prompt="You are helpful.",
+                history=[],
+                query_llm_fn=mock_query_llm,
+                max_search_steps=2,
+                images=imgs,
+                routing_decision=decision,
+            )
+
+        mock_ddg.assert_called_once_with("NASA confirms water on Mars", max_results=5)
+        self.assertTrue(any("analyzing an image provided by the user" in s.lower() for _, s, _ in llm_calls))
+        self.assertIn("NASA", res)
+
+    async def test_llm_client_skips_search_agent_when_decision_says_no_search(self):
+        decision = RoutingDecision(
+            needs_web_search=False,
+            search_query=None,
+            needs_image_processing=False,
+            decision_model_used="gemini-decision-1",
+            decision_provider="GEMINI",
+        )
+        meta = {}
+        with patch("llm_client.query_llm", new=AsyncMock(return_value="Direct reply.")) as mock_q, \
+             patch("llm_client.run_search_augmented_generation", new=AsyncMock()) as mock_rag:
+            res = await llm_client.get_llm_response(
+                prompt="Tell me a joke",
+                system_prompt="Assistant",
+                grounding=True,
+                provider="GEMINI",
+                model="gemini-2.0-flash",
+                metadata=meta,
+                routing_decision=decision,
+            )
+
+        self.assertEqual(res, "Direct reply.")
+        mock_rag.assert_not_called()
+        mock_q.assert_called_once()
+        self.assertFalse(meta.get("grounding_used"))
+        self.assertEqual(meta.get("decision_model"), "gemini-decision-1")
+        self.assertFalse(meta.get("decision_web_search"))
+
+
+class TestBotImageGatingAndCommands(unittest.IsolatedAsyncioTestCase):
+
+    def _make_bot(self):
+        with patch.object(LLMBot, "load_settings", return_value={
+            "llm_provider": "LMSTUDIO",
+            "grounding_enabled": True,
+            "gemini_decision_model": "gemini-decision-1",
+            "gemini_fallback_model": "gemini-2.5-flash-lite",
+        }), patch.object(LLMBot, "load_prompts", return_value={"default": "You are a helpful assistant."}), \
+           patch.object(LLMBot, "load_banned_words", return_value=[]):
+            bot = LLMBot()
+        return bot
+
+    async def test_on_message_skips_image_extraction_when_decision_false(self):
+        bot = self._make_bot()
+        bot_user = MagicMock(id=12345, name="TestBot", display_name="TestBot", display_avatar=None)
+
+        ref_att = MagicMock()
+        ref_att.content_type = "image/png"
+        ref_att.filename = "meme.png"
+        ref_att.size = 100
+
+        ref_msg = MagicMock()
+        ref_msg.id = 777
+        ref_msg.author = MagicMock(id=999, name="Alice")
+        ref_msg.content = "Check out this meme I posted earlier"
+        ref_msg.attachments = [ref_att]
+        ref_msg.embeds = []
+        ref_msg.message_snapshots = []
+
+        ref = MagicMock()
+        ref.message_id = 777
+        ref.type = 0
+        ref.resolved = ref_msg
+
+        status_msg = AsyncMock()
+        msg = MagicMock()
+        msg.id = 888
+        msg.author = MagicMock(id=555, name="Bob")
+        msg.guild = MagicMock()
+        msg.mentions = [bot_user]
+        msg.role_mentions = []
+        msg.content = "<@12345> what time is it in Tokyo?"
+        msg.attachments = []
+        msg.embeds = []
+        msg.message_snapshots = []
+        msg.reference = ref
+        msg.webhook_id = None
+        msg.channel = MagicMock(id=999)
+        msg.channel.fetch_message = AsyncMock(return_value=ref_msg)
+        msg.reply = AsyncMock(return_value=status_msg)
+
+        decision = RoutingDecision(
+            needs_web_search=True,
+            search_query="current time in Tokyo",
+            needs_image_processing=False,
+            decision_model_used="gemini-decision-1",
+            decision_provider="GEMINI",
+        )
+
+        with patch.object(LLMBot, "user", new_callable=PropertyMock, return_value=bot_user), \
+             patch.object(bot, "send_via_webhook", new=AsyncMock(return_value=False)), \
+             patch("bot.decide_message_routing", new=AsyncMock(return_value=decision)) as mock_decide, \
+             patch("bot._extract_images_from_message", new=AsyncMock()) as mock_extract, \
+             patch("bot.get_llm_response", new=AsyncMock(return_value="It is 9:00 AM in Tokyo.")) as mock_llm:
+            await bot.on_message(msg)
+
+        mock_decide.assert_called_once()
+        dec_media = mock_decide.call_args.kwargs["media_context"]
+        self.assertTrue(dec_media["has_any_media_candidates"])
+        self.assertEqual(dec_media["referenced_message"]["image_attachments"], ["meme.png (image/png)"])
+        mock_extract.assert_not_called()
+        mock_llm.assert_called_once()
+        self.assertIsNone(mock_llm.call_args.kwargs["images"])
+        self.assertEqual(mock_llm.call_args.kwargs["routing_decision"], decision)
+        self.assertFalse(bot.last_response_info["image_processing_used"])
+        self.assertFalse(bot.last_response_info["decision_image_processing"])
+        self.assertTrue(bot.last_response_info["decision_web_search"])
+
+    async def test_on_message_extracts_images_when_decision_true(self):
+        bot = self._make_bot()
+        bot_user = MagicMock(id=12345, name="TestBot", display_name="TestBot", display_avatar=None)
+
+        img_att = MagicMock()
+        img_att.content_type = "image/png"
+        img_att.filename = "chart.png"
+        img_att.size = 200
+
+        status_msg = AsyncMock()
+        msg = MagicMock()
+        msg.id = 889
+        msg.author = MagicMock(id=555, name="Bob")
+        msg.guild = MagicMock()
+        msg.mentions = [bot_user]
+        msg.role_mentions = []
+        msg.content = "<@12345> what does this chart show?"
+        msg.attachments = [img_att]
+        msg.embeds = []
+        msg.message_snapshots = []
+        msg.reference = None
+        msg.webhook_id = None
+        msg.channel = MagicMock(id=999)
+        msg.reply = AsyncMock(return_value=status_msg)
+
+        decision = RoutingDecision(
+            needs_web_search=False,
+            search_query=None,
+            needs_image_processing=True,
+            decision_model_used="gemini-decision-1",
+            decision_provider="GEMINI",
+        )
+        extracted = [{"data": b"pngdata", "mime_type": "image/png", "filename": "chart.png"}]
+
+        with patch.object(LLMBot, "user", new_callable=PropertyMock, return_value=bot_user), \
+             patch.object(bot, "send_via_webhook", new=AsyncMock(return_value=False)), \
+             patch("bot.decide_message_routing", new=AsyncMock(return_value=decision)), \
+             patch("bot._extract_images_from_message", new=AsyncMock(return_value=extracted)) as mock_extract, \
+             patch("bot.get_llm_response", new=AsyncMock(return_value="The chart shows growth.")) as mock_llm:
+            await bot.on_message(msg)
+
+        mock_extract.assert_called_once()
+        mock_llm.assert_called_once()
+        self.assertEqual(mock_llm.call_args.kwargs["images"], extracted)
+        self.assertTrue(bot.last_response_info["image_processing_used"])
+
+    async def test_on_message_bare_image_attachment_processes_even_if_decision_false(self):
+        bot = self._make_bot()
+        bot_user = MagicMock(id=12345, name="TestBot", display_name="TestBot", display_avatar=None)
+
+        img_att = MagicMock()
+        img_att.content_type = "image/jpeg"
+        img_att.filename = "photo.jpg"
+        img_att.size = 300
+
+        status_msg = AsyncMock()
+        msg = MagicMock()
+        msg.id = 890
+        msg.author = MagicMock(id=555, name="Bob")
+        msg.guild = MagicMock()
+        msg.mentions = [bot_user]
+        msg.role_mentions = []
+        msg.content = "<@12345>"
+        msg.attachments = [img_att]
+        msg.embeds = []
+        msg.message_snapshots = []
+        msg.reference = None
+        msg.webhook_id = None
+        msg.channel = MagicMock(id=999)
+        msg.reply = AsyncMock(return_value=status_msg)
+
+        decision = RoutingDecision(
+            needs_web_search=False,
+            search_query=None,
+            needs_image_processing=False,
+            decision_model_used="gemini-decision-1",
+            decision_provider="GEMINI",
+        )
+        extracted = [{"data": b"jpgdata", "mime_type": "image/jpeg", "filename": "photo.jpg"}]
+
+        with patch.object(LLMBot, "user", new_callable=PropertyMock, return_value=bot_user), \
+             patch.object(bot, "send_via_webhook", new=AsyncMock(return_value=False)), \
+             patch("bot.decide_message_routing", new=AsyncMock(return_value=decision)), \
+             patch("bot._extract_images_from_message", new=AsyncMock(return_value=extracted)) as mock_extract, \
+             patch("bot.get_llm_response", new=AsyncMock(return_value="Nice photo!")) as mock_llm:
+            await bot.on_message(msg)
+
+        mock_extract.assert_called_once()
+        self.assertEqual(mock_llm.call_args.kwargs["images"], extracted)
+        self.assertIn("Describe this image in detail", mock_llm.call_args[0][0])
+
+    async def test_decision_model_settings_command_and_info(self):
+        bot = self._make_bot()
+        self.assertEqual(bot.gemini_decision_model, DEFAULT_DECISION_MODEL)
+
+        await setup(bot)
+        registered = {c.name: c for c in bot.tree.get_commands()}
+        self.assertIn("decisionmodel", registered)
+
+        interaction = MagicMock()
+        interaction.client = bot
+        interaction.guild = None
+        interaction.response.send_message = AsyncMock()
+
+        saved_data = {}
+        with patch("builtins.open", MagicMock()), \
+             patch("json.dump", side_effect=lambda obj, f, **kw: saved_data.update(obj)):
+            await decision_model_command.callback(interaction, "gemini-decision-2")
+
+        self.assertEqual(bot.gemini_decision_model, "gemini-decision-2")
+        self.assertEqual(saved_data.get("gemini_decision_model"), "gemini-decision-2")
+        interaction.response.send_message.assert_called_with(
+            "✅ Decision model updated to **gemini-decision-2**.", ephemeral=True
+        )
+
+        # Verify /info includes decision model and routing fields
+        bot.last_response_info = {
+            "provider": "GEMINI",
+            "model": "gemini-2.0-flash",
+            "temperature": 0.7,
+            "grounding_enabled": True,
+            "grounding_used": False,
+            "system_prompt": "Helpful.",
+            "prompt_name": "default",
+            "random_mode": False,
+            "image_processing_used": False,
+            "decision_model": "gemini-decision-1",
+            "decision_fallback_used": False,
+            "decision_web_search": False,
+            "decision_image_processing": False,
+        }
+        interaction.response.send_message.reset_mock()
+        await info_command.callback(interaction)
+        embed = interaction.response.send_message.call_args[1]["embed"]
+        fields = {f.name: f.value for f in embed.fields}
+        self.assertEqual(fields["🧭 Decision Model"], "`gemini-decision-1`")
+        self.assertEqual(fields["🧭 Decision Routing"], "Search: **No** | Images: **No**")
+
+
+class TestGroundingModes(unittest.IsolatedAsyncioTestCase):
+
+    def test_normalize_and_format_grounding_mode(self):
+        self.assertEqual(normalize_grounding_mode(True), GROUNDING_MODE_WEBSEARCH)
+        self.assertEqual(normalize_grounding_mode(False), GROUNDING_MODE_OFF)
+        self.assertEqual(normalize_grounding_mode(None), GROUNDING_MODE_OFF)
+        self.assertEqual(normalize_grounding_mode("google"), GROUNDING_MODE_GOOGLE)
+        self.assertEqual(normalize_grounding_mode("built-in"), GROUNDING_MODE_GOOGLE)
+        self.assertEqual(normalize_grounding_mode("websearch"), GROUNDING_MODE_WEBSEARCH)
+        self.assertEqual(normalize_grounding_mode("duckduckgo"), GROUNDING_MODE_WEBSEARCH)
+        self.assertEqual(normalize_grounding_mode("off"), GROUNDING_MODE_OFF)
+        self.assertEqual(normalize_grounding_mode("unknown"), GROUNDING_MODE_OFF)
+
+        self.assertEqual(format_grounding_mode("google"), "Google Built-in Grounding")
+        self.assertEqual(format_grounding_mode("websearch"), "Bot Web Search (DuckDuckGo + Jina)")
+        self.assertEqual(format_grounding_mode("off"), "Off (No Web Access)")
+
+    async def test_gemini_native_google_search_attaches_tool_and_formats_citations(self):
+        chunk1 = MagicMock()
+        chunk1.web = MagicMock(uri="https://weather.com/austin", title="Weather.com - Austin")
+        chunk2 = MagicMock()
+        chunk2.web = MagicMock(uri="https://www.noaa.gov/forecast", title="")
+
+        grounding_meta = MagicMock()
+        grounding_meta.web_search_queries = ["austin weather"]
+        grounding_meta.grounding_chunks = [chunk1, chunk2]
+
+        candidate = MagicMock()
+        candidate.grounding_metadata = grounding_meta
+
+        fake_response = MagicMock()
+        fake_response.text = "Today's weather in Austin is sunny."
+        fake_response.candidates = [candidate]
+
+        fake_chat = MagicMock()
+        fake_chat.send_message = AsyncMock(return_value=fake_response)
+
+        fake_client = MagicMock()
+        fake_client.aio = MagicMock()
+        fake_client.aio.chats = MagicMock()
+        fake_client.aio.chats.create = MagicMock(return_value=fake_chat)
+
+        captured_config = {}
+        fake_types = MagicMock()
+        fake_types.GoogleSearch.return_value = "GOOGLE_SEARCH_OBJ"
+        fake_types.Tool.return_value = "GOOGLE_TOOL_OBJ"
+
+        def _capture_config(**kwargs):
+            captured_config.update(kwargs)
+            return kwargs
+
+        fake_types.GenerateContentConfig.side_effect = _capture_config
+
+        meta = {}
+        with patch("llm_client_gemini.types", fake_types):
+            res = await llm_client_gemini._execute_gemini_request(
+                client=fake_client,
+                model_name="gemini-2.5-flash",
+                prompt="What is the weather in Austin?",
+                system_prompt="You are helpful.",
+                history=[],
+                images=None,
+                temperature=0.7,
+                timeout=10.0,
+                use_google_search=True,
+                metadata=meta,
+            )
+
+        fake_types.GoogleSearch.assert_called_once()
+        fake_types.Tool.assert_called_once_with(google_search="GOOGLE_SEARCH_OBJ")
+        self.assertEqual(captured_config.get("tools"), ["GOOGLE_TOOL_OBJ"])
+        self.assertTrue(meta.get("grounding_used"))
+        self.assertEqual(meta.get("grounding_method"), "google")
+        self.assertEqual(meta.get("google_search_queries"), ["austin weather"])
+        self.assertIn("-# Source: [Weather.com - Austin](<https://weather.com/austin>)", res)
+        self.assertIn("-# Source: [noaa.gov](<https://www.noaa.gov/forecast>)", res)
+
+    async def test_google_mode_decision_true_uses_native_google_search(self):
+        decision = RoutingDecision(
+            needs_web_search=True,
+            search_query="latest spacex launch",
+            needs_image_processing=False,
+            decision_model_used="gemini-decision-1",
+            decision_provider="GEMINI",
+        )
+        meta = {}
+        with patch("llm_client.query_llm", new=AsyncMock(return_value="SpaceX launched today.")) as mock_q, \
+             patch("llm_client.run_search_augmented_generation", new=AsyncMock()) as mock_rag:
+            res = await llm_client.get_llm_response(
+                prompt="When did SpaceX last launch?",
+                system_prompt="Assistant",
+                grounding="google",
+                provider="GEMINI",
+                model="gemini-2.5-flash",
+                metadata=meta,
+                routing_decision=decision,
+            )
+
+        self.assertEqual(res, "SpaceX launched today.")
+        mock_rag.assert_not_called()
+        mock_q.assert_called_once()
+        self.assertTrue(mock_q.call_args.kwargs["use_google_search"])
+        self.assertEqual(meta.get("grounding_mode"), "google")
+        self.assertEqual(meta.get("grounding_resolved_mode"), "google")
+
+    async def test_google_mode_decision_false_omits_google_search_tool(self):
+        decision = RoutingDecision(
+            needs_web_search=False,
+            search_query=None,
+            needs_image_processing=False,
+            decision_model_used="gemini-decision-1",
+            decision_provider="GEMINI",
+        )
+        meta = {}
+        with patch("llm_client.query_llm", new=AsyncMock(return_value="Here is a joke.")) as mock_q, \
+             patch("llm_client.run_search_augmented_generation", new=AsyncMock()) as mock_rag:
+            res = await llm_client.get_llm_response(
+                prompt="Tell me a joke",
+                system_prompt="Assistant",
+                grounding="google",
+                provider="GEMINI",
+                model="gemini-2.5-flash",
+                metadata=meta,
+                routing_decision=decision,
+            )
+
+        self.assertEqual(res, "Here is a joke.")
+        mock_rag.assert_not_called()
+        mock_q.assert_called_once()
+        self.assertFalse(mock_q.call_args.kwargs["use_google_search"])
+        self.assertFalse(meta.get("grounding_used"))
+
+    async def test_google_mode_on_lmstudio_falls_back_to_websearch(self):
+        decision = RoutingDecision(
+            needs_web_search=True,
+            search_query="test query",
+            needs_image_processing=False,
+            decision_model_used="gemini-decision-1",
+            decision_provider="GEMINI",
+        )
+        meta = {}
+        with patch("llm_client.run_search_augmented_generation", new=AsyncMock(return_value="Web search result.")) as mock_rag, \
+             patch("llm_client.query_llm", new=AsyncMock()) as mock_q:
+            res = await llm_client.get_llm_response(
+                prompt="Search something",
+                system_prompt="Assistant",
+                grounding="google",
+                provider="LMSTUDIO",
+                metadata=meta,
+                routing_decision=decision,
+            )
+
+        self.assertEqual(res, "Web search result.")
+        mock_rag.assert_called_once()
+        mock_q.assert_not_called()
+        self.assertEqual(meta.get("grounding_mode"), "google")
+        self.assertEqual(meta.get("grounding_resolved_mode"), "websearch")
+
+    async def test_off_mode_disables_all_web_access(self):
+        decision = RoutingDecision(
+            needs_web_search=True,
+            search_query="should not run",
+            needs_image_processing=False,
+        )
+        meta = {}
+        with patch("llm_client.query_llm", new=AsyncMock(return_value="Offline answer.")) as mock_q, \
+             patch("llm_client.run_search_augmented_generation", new=AsyncMock()) as mock_rag:
+            res = await llm_client.get_llm_response(
+                prompt="Hello",
+                system_prompt="Assistant",
+                grounding="off",
+                provider="GEMINI",
+                model="gemini-2.5-flash",
+                metadata=meta,
+                routing_decision=decision,
+            )
+
+        self.assertEqual(res, "Offline answer.")
+        mock_rag.assert_not_called()
+        mock_q.assert_called_once()
+        self.assertFalse(mock_q.call_args.kwargs.get("use_google_search", False))
+        self.assertFalse(meta.get("grounding_enabled"))
+
+    async def test_grounding_command_modes_legacy_migration_and_websearch_removed(self):
+        # Legacy settings migration: grounding_enabled=True -> websearch, False -> off
+        with patch.object(LLMBot, "load_settings", return_value={"grounding_enabled": True, "llm_provider": "LMSTUDIO"}), \
+             patch.object(LLMBot, "load_prompts", return_value={"default": "Helpful."}), \
+             patch.object(LLMBot, "load_banned_words", return_value=[]):
+            bot_true = LLMBot()
+            self.assertEqual(bot_true.grounding_mode, GROUNDING_MODE_WEBSEARCH)
+            self.assertTrue(bot_true.grounding_enabled)
+
+        with patch.object(LLMBot, "load_settings", return_value={"grounding_enabled": False, "llm_provider": "LMSTUDIO"}), \
+             patch.object(LLMBot, "load_prompts", return_value={"default": "Helpful."}), \
+             patch.object(LLMBot, "load_banned_words", return_value=[]):
+            bot_false = LLMBot()
+            self.assertEqual(bot_false.grounding_mode, GROUNDING_MODE_OFF)
+            self.assertFalse(bot_false.grounding_enabled)
+
+        # Setup command tree: /grounding present, /websearch removed
+        await setup(bot_false)
+        registered = {c.name: c for c in bot_false.tree.get_commands()}
+        self.assertIn("grounding", registered)
+        self.assertNotIn("websearch", registered)
+
+        interaction = MagicMock()
+        interaction.client = bot_false
+        interaction.response.send_message = AsyncMock()
+
+        saved_data = {}
+        with patch("builtins.open", MagicMock()), \
+             patch("json.dump", side_effect=lambda obj, f, **kw: saved_data.update(obj)):
+            # Select google while on LMSTUDIO -> includes fallback note
+            choice_google = bot_module.app_commands.Choice(name="Google Built-in Grounding (Gemini)", value="google")
+            await grounding_command.callback(interaction, choice_google)
+            self.assertEqual(bot_false.grounding_mode, "google")
+            self.assertEqual(saved_data.get("grounding_mode"), "google")
+            self.assertTrue(saved_data.get("grounding_enabled"))
+            msg_google = interaction.response.send_message.call_args[0][0]
+            self.assertIn("Google Built-in Grounding", msg_google)
+            self.assertIn("LMSTUDIO", msg_google)
+
+            # Select websearch
+            choice_ws = bot_module.app_commands.Choice(name="Bot Web Search (DuckDuckGo + Jina)", value="websearch")
+            await grounding_command.callback(interaction, choice_ws)
+            self.assertEqual(bot_false.grounding_mode, "websearch")
+            self.assertEqual(saved_data.get("grounding_mode"), "websearch")
+
+            # Select off
+            choice_off = bot_module.app_commands.Choice(name="Off (No Web Access)", value="off")
+            await grounding_command.callback(interaction, choice_off)
+            self.assertEqual(bot_false.grounding_mode, "off")
+            self.assertFalse(bot_false.grounding_enabled)
+            self.assertEqual(saved_data.get("grounding_mode"), "off")
+
+        # Verify /info displays grounding mode name
+        bot_false.last_response_info = {
+            "provider": "LMSTUDIO",
+            "model": "local-model",
+            "temperature": 0.7,
+            "grounding_mode": "google",
+            "grounding_resolved_mode": "websearch",
+            "grounding_enabled": True,
+            "grounding_used": True,
+            "system_prompt": "Helpful.",
+            "prompt_name": "default",
+            "random_mode": False,
+            "image_processing_used": False,
+        }
+        interaction.response.send_message.reset_mock()
+        await info_command.callback(interaction)
+        embed = interaction.response.send_message.call_args[1]["embed"]
+        fields = {f.name: f.value for f in embed.fields}
+        self.assertEqual(
+            fields["🌍 Grounding Setting"],
+            "**Google Built-in Grounding *(fallback: Bot Web Search)***"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
