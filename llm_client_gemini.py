@@ -6,10 +6,16 @@ import time
 import inspect
 import asyncio
 import urllib.parse
-from typing import List, Dict, Optional, Any, Callable, Awaitable, Tuple
+from typing import List, Dict, Optional, Any, Callable, Awaitable, Tuple, Union
 
 DEFAULT_PRIMARY_RETRIES = 2
 PRIMARY_RETRY_BACKOFFS = (0.5, 1.5)
+GEMINI_DECISIONS_API_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
+
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None
 
 try:
     from google import genai
@@ -17,6 +23,16 @@ try:
 except ImportError:
     genai = None
     types = None
+
+
+def is_gemini_decisions_api_model(model_name: Optional[str]) -> bool:
+    """Returns True if the model targets the Gemini Decisions API (e.g., gemini-decision-1)."""
+    if not model_name:
+        return False
+    normalized = model_name.strip().lower()
+    if normalized.startswith("models/"):
+        normalized = normalized[len("models/"):]
+    return normalized.startswith("gemini-decision-")
 
 
 def _get_default_model() -> str:
@@ -746,4 +762,82 @@ async def get_llm_response(
             )
 
     return _format_gemini_error(primary_exc, active_model, active_timeout)
+
+
+async def get_gemini_decisions_response(
+    input_text: str,
+    questions: Dict[str, Dict[str, Any]],
+    model_name: str = "gemini-decision-1",
+    timeout: Optional[float] = None,
+    api_key: Optional[str] = None,
+) -> Union[Dict[str, Any], str]:
+    """
+    Calls the Gemini Decisions API (v1beta/decisions) for zero-output-token routing models
+    such as `gemini-decision-1`.
+
+    Returns the parsed JSON response dict on success, or a formatted `⚠️ ...` error string on failure.
+    """
+    resolved_key = api_key or os.getenv("GEMINI_API_KEY")
+    if not resolved_key:
+        print("Error: GEMINI_API_KEY not found in .env file.")
+        return "⚠️ **Gemini Configuration Error**: The `GEMINI_API_KEY` is missing. Please ask the bot administrator to configure it."
+
+    if aiohttp is None:
+        return "⚠️ **Gemini Client Error**: `aiohttp` is not installed, so the Gemini Decisions API cannot be called."
+
+    clean_model = (model_name or "gemini-decision-1").strip()
+    if clean_model.lower().startswith("models/"):
+        clean_model = clean_model[len("models/"):]
+
+    active_timeout = timeout if timeout is not None else _get_default_timeout()
+    client_timeout = (
+        aiohttp.ClientTimeout(total=active_timeout)
+        if (active_timeout and active_timeout > 0)
+        else aiohttp.ClientTimeout(total=None)
+    )
+
+    payload = {
+        "model": clean_model,
+        "input": input_text,
+        "questions": questions,
+    }
+    headers = {
+        "x-goog-api-key": resolved_key,
+        "Content-Type": "application/json",
+    }
+
+    print(f"Sending request to Gemini Decisions API (Model: {clean_model})...")
+    try:
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+            async with session.post(
+                GEMINI_DECISIONS_API_URL,
+                headers=headers,
+                json=payload,
+            ) as resp:
+                resp_text = await resp.text()
+                if resp.status >= 400:
+                    err_msg = f"{resp.status}: {resp_text}"
+                    try:
+                        err_json = json.loads(resp_text)
+                        err_obj = err_json.get("error", {}) if isinstance(err_json, dict) else {}
+                        status_str = err_obj.get("status", "")
+                        message_str = err_obj.get("message", "")
+                        if status_str or message_str:
+                            err_msg = f"{resp.status} {status_str}: {message_str}".strip()
+                    except Exception:
+                        pass
+                    print(f"Gemini Decisions API HTTP Error ({clean_model}): {err_msg}")
+                    return _format_gemini_error(Exception(err_msg), clean_model, active_timeout)
+
+                data = json.loads(resp_text)
+                if not isinstance(data, dict):
+                    return f"⚠️ **Gemini API Error**: Unexpected Decisions API response type: {type(data).__name__}"
+                print(f"Successfully received response from Gemini Decisions API ({clean_model}).")
+                return data
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        print(f"Gemini Decisions API Timeout ({clean_model}): {exc}")
+        return _format_gemini_error(exc, clean_model, active_timeout)
+    except Exception as exc:
+        print(f"Gemini Decisions API Exception ({clean_model}): {exc}")
+        return _format_gemini_error(exc, clean_model, active_timeout)
 

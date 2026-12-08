@@ -5,7 +5,11 @@ import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
-from llm_client_gemini import get_llm_response as get_gemini_response
+from llm_client_gemini import (
+    get_llm_response as get_gemini_response,
+    get_gemini_decisions_response,
+    is_gemini_decisions_api_model,
+)
 from llm_client_lmstudio import get_llm_response as get_lmstudio_response
 
 DEFAULT_DECISION_MODEL = "gemini-decision-1"
@@ -252,6 +256,112 @@ def _build_decision_system_prompt(allow_web_search: bool, has_media: bool) -> st
     )
 
 
+def _build_decisions_api_questions(allow_web_search: bool, has_media: bool) -> Dict[str, Dict[str, Any]]:
+    """Builds the structured `noul` (yes/no) question map for the Gemini Decisions API."""
+    questions: Dict[str, Dict[str, Any]] = {}
+
+    if allow_web_search:
+        questions["web_search"] = {
+            "type": "noul",
+            "instructions": (
+                "Does answering the user's prompt require a web search for real-time information, "
+                "current events, recent news, live scores/weather, specifications of recently released products, "
+                "fact-checking claims, or an explicit request to search the web?"
+            ),
+            "criteria": {
+                "true_description": (
+                    "Answering requires up-to-date/real-time info, recent events, live data, "
+                    "fact-checking a claim or screenshot, or the user explicitly asked to search the web."
+                ),
+                "false_description": (
+                    "General knowledge, greetings, coding, math, creative writing, "
+                    "or casual conversational replies that do not need web search."
+                ),
+            },
+        }
+
+    if has_media:
+        questions["image_processing"] = {
+            "type": "noul",
+            "instructions": (
+                "Does answering the user's message require inspecting or analyzing attached, embedded, "
+                "linked, forwarded, or replied-to images or visual media?"
+            ),
+            "criteria": {
+                "true_description": (
+                    "The user asks to describe, read, identify, explain, or fact-check an image/screenshot/media, "
+                    "asks 'what is this?' or 'is this real?', or sent a bare image/media message with no text."
+                ),
+                "false_description": (
+                    "Unrelated text chat that does not depend on inspecting any image, "
+                    "even if replying to a message that happened to contain an image or a regular non-image webpage link."
+                ),
+            },
+        }
+
+    return questions
+
+
+def _extract_noul_bool(answer_entry: Any, threshold: float = 0.5, default: bool = False) -> bool:
+    """Extracts a boolean decision from a Gemini Decisions API `noul` answer object."""
+    if isinstance(answer_entry, bool):
+        return answer_entry
+    if isinstance(answer_entry, (int, float)):
+        return float(answer_entry) >= threshold
+    if isinstance(answer_entry, dict):
+        for key in ("noul", "probability", "score"):
+            val = answer_entry.get(key)
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, (int, float)):
+                return float(val) >= threshold
+    return default
+
+
+def parse_decisions_api_response(
+    response_data: Dict[str, Any],
+    allow_web_search: bool = True,
+    has_media: bool = False,
+    threshold: float = 0.5,
+) -> RoutingDecision:
+    """
+    Parses a Gemini Decisions API JSON response into a RoutingDecision,
+    enforcing web-search and media invariants.
+    """
+    answers = response_data.get("answers")
+    if not isinstance(answers, dict):
+        answers = response_data.get("results")
+    if not isinstance(answers, dict):
+        answers = {}
+
+    needs_web_search = False
+    if allow_web_search and "web_search" in answers:
+        needs_web_search = _extract_noul_bool(answers["web_search"], threshold=threshold, default=False)
+
+    needs_image_processing = False
+    if has_media:
+        if "image_processing" in answers:
+            needs_image_processing = _extract_noul_bool(
+                answers["image_processing"],
+                threshold=threshold,
+                default=True,
+            )
+        else:
+            needs_image_processing = True
+
+    try:
+        raw_str = json.dumps(response_data)
+    except Exception:
+        raw_str = str(response_data)
+
+    return RoutingDecision(
+        needs_web_search=needs_web_search,
+        search_query=None,
+        needs_image_processing=needs_image_processing,
+        raw_response=raw_str,
+    )
+
+
 def _extract_decision_error_reason(
     raw_resp: Optional[str],
     decision_meta: Optional[Dict[str, Any]] = None,
@@ -299,7 +409,8 @@ async def decide_message_routing(
     fallback_timeout: Optional[float] = None,
     thinking_enabled: bool = False,
     query_gemini_fn: Optional[Callable[..., Awaitable[Optional[str]]]] = None,
-    query_lmstudio_fn: Optional[Callable[..., Awaitable[Optional[str]]]] = None
+    query_lmstudio_fn: Optional[Callable[..., Awaitable[Optional[str]]]] = None,
+    query_gemini_decision_fn: Optional[Callable[..., Awaitable[Any]]] = None,
 ) -> Optional[RoutingDecision]:
     """
     Runs the decision model (defaulting to gemini-decision-1) to determine whether
@@ -334,41 +445,79 @@ async def decide_message_routing(
 
     tried_gemini_models = set()
     has_gemini_key = bool(os.getenv("GEMINI_API_KEY"))
-    failure_reason: Optional[str] = None if (query_gemini_fn is not None or has_gemini_key) else "GEMINI_API_KEY missing"
+    use_decisions_api = is_gemini_decisions_api_model(target_decision_model) and (
+        query_gemini_decision_fn is not None or query_gemini_fn is None
+    )
+    can_try_gemini = (
+        query_gemini_decision_fn is not None
+        or query_gemini_fn is not None
+        or has_gemini_key
+    )
+    failure_reason: Optional[str] = None if can_try_gemini else "GEMINI_API_KEY missing"
 
     # 1. Try Gemini decision model (even when main provider is LMSTUDIO)
-    if query_gemini_fn is not None or has_gemini_key:
+    if can_try_gemini:
         decision_meta: Dict[str, Any] = {}
         tried_gemini_models.add(target_decision_model.strip().lower())
         last_exc: Optional[Exception] = None
-        try:
-            raw_resp = await gemini_fn(
-                prompt=decision_input,
-                system_prompt=decision_system,
-                history=[],
-                model_name=target_decision_model,
-                images=None,
-                temperature=0.0,
-                fallback_model=target_fallback_model,
-                timeout=timeout,
-                fallback_timeout=fallback_timeout,
-                metadata=decision_meta,
-                status_callback=None,
-                max_retries=0
-            )
-        except Exception as e:
-            print(f"Decision model '{target_decision_model}' raised exception: {e}")
-            last_exc = e
-            raw_resp = None
+        raw_resp: Optional[str] = None
 
-        if raw_resp and not raw_resp.startswith("⚠️"):
-            decision = parse_routing_decision(raw_resp, allow_web_search=allow_web_search, has_media=has_media)
-            decision.decision_provider = "GEMINI"
-            decision.decision_model_used = decision_meta.get("model") or target_decision_model
-            decision.decision_fallback_used = bool(decision_meta.get("fallback_used", False))
-            if decision.decision_fallback_used:
-                decision.decision_fallback_reason = decision_meta.get("fallback_reason") or "transient error"
-            return decision
+        if use_decisions_api:
+            decisions_fn = query_gemini_decision_fn or get_gemini_decisions_response
+            questions = _build_decisions_api_questions(allow_web_search=allow_web_search, has_media=has_media)
+            try:
+                api_resp = await decisions_fn(
+                    input_text=decision_input,
+                    questions=questions,
+                    model_name=target_decision_model,
+                    timeout=timeout,
+                )
+            except Exception as e:
+                print(f"Decision model '{target_decision_model}' raised exception: {e}")
+                last_exc = e
+                api_resp = None
+
+            if isinstance(api_resp, dict):
+                decision = parse_decisions_api_response(
+                    api_resp,
+                    allow_web_search=allow_web_search,
+                    has_media=has_media,
+                )
+                decision.decision_provider = "GEMINI"
+                decision.decision_model_used = target_decision_model
+                decision.decision_fallback_used = False
+                return decision
+            elif isinstance(api_resp, str):
+                raw_resp = api_resp
+        else:
+            try:
+                raw_resp = await gemini_fn(
+                    prompt=decision_input,
+                    system_prompt=decision_system,
+                    history=[],
+                    model_name=target_decision_model,
+                    images=None,
+                    temperature=0.0,
+                    fallback_model=target_fallback_model,
+                    timeout=timeout,
+                    fallback_timeout=fallback_timeout,
+                    metadata=decision_meta,
+                    status_callback=None,
+                    max_retries=0
+                )
+            except Exception as e:
+                print(f"Decision model '{target_decision_model}' raised exception: {e}")
+                last_exc = e
+                raw_resp = None
+
+            if raw_resp and not raw_resp.startswith("⚠️"):
+                decision = parse_routing_decision(raw_resp, allow_web_search=allow_web_search, has_media=has_media)
+                decision.decision_provider = "GEMINI"
+                decision.decision_model_used = decision_meta.get("model") or target_decision_model
+                decision.decision_fallback_used = bool(decision_meta.get("fallback_used", False))
+                if decision.decision_fallback_used:
+                    decision.decision_fallback_reason = decision_meta.get("fallback_reason") or "transient error"
+                return decision
 
         failure_reason = _extract_decision_error_reason(raw_resp, decision_meta, last_exc)
         print(f"Decision model '{target_decision_model}' failed ({failure_reason}).")

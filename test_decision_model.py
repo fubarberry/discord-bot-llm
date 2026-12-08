@@ -1147,5 +1147,183 @@ class TestDiscordMessageChunking(unittest.IsolatedAsyncioTestCase):
         self.assertIn(source_line, sent_chunks[1])
 
 
+class TestGeminiDecisionsAPI(unittest.IsolatedAsyncioTestCase):
+
+    def test_is_gemini_decisions_api_model(self):
+        self.assertTrue(llm_client_gemini.is_gemini_decisions_api_model("gemini-decision-1"))
+        self.assertTrue(llm_client_gemini.is_gemini_decisions_api_model("models/gemini-decision-1"))
+        self.assertTrue(llm_client_gemini.is_gemini_decisions_api_model("  GEMINI-DECISION-1-preview "))
+        self.assertFalse(llm_client_gemini.is_gemini_decisions_api_model("gemini-2.5-flash-lite"))
+        self.assertFalse(llm_client_gemini.is_gemini_decisions_api_model("gemini-3.5-flash-lite"))
+        self.assertFalse(llm_client_gemini.is_gemini_decisions_api_model(None))
+
+    def test_parse_decisions_api_response_answers_and_results(self):
+        resp_answers = {
+            "answers": {
+                "web_search": {"type": "noul", "noul": 0.92, "confidence": 0.92},
+                "image_processing": {"type": "noul", "noul": 0.08, "confidence": 0.92},
+            },
+            "usage": {"total_input_tokens": 50, "total_output_tokens": 0},
+        }
+        d = decision_agent.parse_decisions_api_response(resp_answers, allow_web_search=True, has_media=True)
+        self.assertTrue(d.needs_web_search)
+        self.assertIsNone(d.search_query)
+        self.assertFalse(d.needs_image_processing)
+
+        # Also support `results` + `probability` shape and enforce invariants
+        resp_results = {
+            "results": {
+                "web_search": {"probability": 0.85},
+                "image_processing": {"probability": 0.95},
+            }
+        }
+        d2 = decision_agent.parse_decisions_api_response(resp_results, allow_web_search=False, has_media=False)
+        self.assertFalse(d2.needs_web_search)
+        self.assertFalse(d2.needs_image_processing)
+
+        # Missing image_processing answer with media present should default safely to True
+        d3 = decision_agent.parse_decisions_api_response({"answers": {}}, allow_web_search=True, has_media=True)
+        self.assertFalse(d3.needs_web_search)
+        self.assertTrue(d3.needs_image_processing)
+
+    async def test_decide_message_routing_uses_decisions_api_for_gemini_decision_1(self):
+        captured = {}
+
+        async def mock_decisions_api(input_text, questions, model_name, timeout=None):
+            captured["input_text"] = input_text
+            captured["questions"] = questions
+            captured["model_name"] = model_name
+            captured["timeout"] = timeout
+            return {
+                "answers": {
+                    "web_search": {"type": "noul", "noul": 0.96, "confidence": 0.96},
+                    "image_processing": {"type": "noul", "noul": 0.88, "confidence": 0.88},
+                }
+            }
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}), \
+             patch("decision_agent.get_gemini_decisions_response", side_effect=mock_decisions_api):
+            decision = await decide_message_routing(
+                prompt="Is this news headline real?",
+                history=[{"role": "user", "content": "Look at this"}],
+                media_context={
+                    "has_any_media_candidates": True,
+                    "current_message": {"image_attachments": ["headline.png (image/png)"]},
+                },
+                allow_web_search=True,
+                decision_model="gemini-decision-1",
+                fallback_model="gemini-2.5-flash-lite",
+                active_provider="GEMINI",
+                active_model="gemini-3.5-flash-lite",
+                timeout=5.0,
+            )
+
+        self.assertIsNotNone(decision)
+        self.assertEqual(captured["model_name"], "gemini-decision-1")
+        self.assertEqual(captured["timeout"], 5.0)
+        self.assertIn("web_search", captured["questions"])
+        self.assertIn("image_processing", captured["questions"])
+        self.assertEqual(captured["questions"]["web_search"]["type"], "noul")
+        self.assertEqual(captured["questions"]["image_processing"]["type"], "noul")
+        self.assertTrue(decision.needs_web_search)
+        self.assertIsNone(decision.search_query)
+        self.assertTrue(decision.needs_image_processing)
+        self.assertEqual(decision.decision_provider, "GEMINI")
+        self.assertEqual(decision.decision_model_used, "gemini-decision-1")
+        self.assertFalse(decision.decision_fallback_used)
+
+    async def test_decisions_api_error_falls_back_to_fallback_model(self):
+        async def failing_decisions_api(**kwargs):
+            return "⚠️ **Gemini API Error (Timeout)**: The request to model `gemini-decision-1` timed out after 5.0s."
+
+        fallback_calls = []
+
+        async def mock_gemini_fallback(**kwargs):
+            fallback_calls.append(kwargs["model_name"])
+            return '{"web_search": false, "search_query": null, "image_processing": false}'
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
+            decision = await decide_message_routing(
+                prompt="Hello!",
+                media_context={"has_any_media_candidates": False},
+                allow_web_search=True,
+                decision_model="gemini-decision-1",
+                fallback_model="gemini-2.5-flash-lite",
+                active_provider="GEMINI",
+                active_model="gemini-3.5-flash-lite",
+                query_gemini_decision_fn=failing_decisions_api,
+                query_gemini_fn=mock_gemini_fallback,
+            )
+
+        self.assertIsNotNone(decision)
+        self.assertEqual(fallback_calls, ["gemini-2.5-flash-lite"])
+        self.assertTrue(decision.decision_fallback_used)
+        self.assertEqual(decision.decision_model_used, "gemini-2.5-flash-lite")
+        self.assertEqual(decision.decision_fallback_reason, "timeout after 5.0s")
+
+    async def test_get_gemini_decisions_response_http_request_and_error(self):
+        captured_post = {}
+
+        class _FakeResponse:
+            def __init__(self, status, body):
+                self.status = status
+                self._body = body
+
+            async def text(self):
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _FakeSession:
+            def __init__(self, response):
+                self._response = response
+
+            def post(self, url, headers=None, json=None):
+                captured_post["url"] = url
+                captured_post["headers"] = headers
+                captured_post["json"] = json
+                return self._response
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        ok_resp = _FakeResponse(200, '{"answers": {"web_search": {"type": "noul", "noul": 0.91}}}')
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-api-key"}), \
+             patch.object(llm_client_gemini.aiohttp, "ClientSession", return_value=_FakeSession(ok_resp)):
+            res = await llm_client_gemini.get_gemini_decisions_response(
+                input_text="What is the weather today?",
+                questions={"web_search": {"type": "noul", "instructions": "Needs web search?"}},
+                model_name="gemini-decision-1",
+                timeout=5.0,
+            )
+
+        self.assertIsInstance(res, dict)
+        self.assertEqual(captured_post["url"], "https://generativelanguage.googleapis.com/v1beta/decisions")
+        self.assertEqual(captured_post["headers"]["x-goog-api-key"], "test-api-key")
+        self.assertEqual(captured_post["json"]["model"], "gemini-decision-1")
+        self.assertEqual(res["answers"]["web_search"]["noul"], 0.91)
+
+        err_resp = _FakeResponse(404, '{"error": {"code": 404, "message": "Model not found", "status": "NOT_FOUND"}}')
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-api-key"}), \
+             patch.object(llm_client_gemini.aiohttp, "ClientSession", return_value=_FakeSession(err_resp)):
+            err_res = await llm_client_gemini.get_gemini_decisions_response(
+                input_text="Hello",
+                questions={"web_search": {"type": "noul", "instructions": "Needs web search?"}},
+                model_name="gemini-decision-1",
+                timeout=5.0,
+            )
+
+        self.assertIsInstance(err_res, str)
+        self.assertTrue(err_res.startswith("⚠️"))
+        self.assertIn("Model Not Found", err_res)
+
+
 if __name__ == "__main__":
     unittest.main()
