@@ -372,6 +372,79 @@ def _inspect_message_media(msg: Any) -> Dict[str, Any]:
     }
 
 
+def chunk_discord_message(content: str, max_len: int = 2000) -> List[str]:
+    """
+    Splits a response into <= max_len Discord message chunks without breaking
+    source citations, markdown hyperlinks, URLs, or lines across messages.
+    """
+    if not content or len(content) <= max_len:
+        return [content]
+
+    link_or_url_re = re.compile(r'\[[^\]]+\]\(<?https?://[^)\s>]+>?\)|<?https?://[^\s>]+>?')
+    chunks: List[str] = []
+    remaining = content
+
+    while len(remaining) > max_len:
+        window = remaining[:max_len + 1]
+        split_at: Optional[int] = None
+
+        # Priority 1: Keep a trailing -# Source: block together if it fits in one message
+        for m in re.finditer(r'\n\n', window):
+            idx = m.start()
+            if idx > 0:
+                after = remaining[idx + 2:].lstrip('\r\n')
+                if after.lower().startswith("-# source:") and len(after) <= max_len:
+                    split_at = idx
+                    break
+
+        if split_at is None:
+            para_idx = window.rfind('\n\n')
+            if para_idx >= max_len // 2:
+                split_at = para_idx
+
+        # Priority 2: Split on a single line boundary so no source/footer line is broken
+        if split_at is None:
+            nl_idx = window.rfind('\n')
+            if nl_idx > 0:
+                split_at = nl_idx
+
+        # Priority 3: Protect inline markdown links / bare URLs and split on whitespace
+        if split_at is None:
+            limit = max_len
+            for m in link_or_url_re.finditer(remaining):
+                start, end = m.start(), m.end()
+                if start >= max_len:
+                    break
+                if 0 < start < max_len < end and (end - start) <= max_len:
+                    limit = start
+                    break
+
+            search_slice = remaining[:limit + 1]
+            ws_idx = max(search_slice.rfind(' '), search_slice.rfind('\t'))
+            if ws_idx > 0:
+                split_at = ws_idx
+            elif limit < max_len and limit > 0:
+                split_at = limit
+
+        # Priority 4: Hard split fallback for single unbreakable tokens > max_len
+        if split_at is None or split_at <= 0:
+            split_at = max_len
+
+        chunk = remaining[:split_at].rstrip()
+        rest = remaining[split_at:].lstrip('\r\n ')
+        if not chunk:
+            chunk = remaining[:max_len]
+            rest = remaining[max_len:]
+
+        chunks.append(chunk)
+        remaining = rest
+
+    if remaining:
+        chunks.append(remaining)
+
+    return chunks or [content]
+
+
 MAX_ROLE_MEMBERS_FOR_PING = 5
 
 
@@ -781,11 +854,8 @@ class LLMBot(commands.Bot):
                 if self.user and hasattr(self.user, "display_avatar") and self.user.display_avatar:
                     clean_avatar_url = self.user.display_avatar.url
 
-            # Chunk content into <= 2000 chars if necessary
-            if len(content) > 2000:
-                parts = [content[i:i + 2000] for i in range(0, len(content), 2000)]
-            else:
-                parts = [content]
+            # Chunk content into <= 2000 chars without breaking links or source lines
+            parts = chunk_discord_message(content, max_len=2000)
 
             # Validate / sanitize username
             clean_username = username
@@ -1268,6 +1338,7 @@ class LLMBot(commands.Bot):
                         "decision_model": resp_metadata.get("decision_model") or (routing_decision.decision_model_used if routing_decision else self.gemini_decision_model),
                         "decision_provider": resp_metadata.get("decision_provider") or (routing_decision.decision_provider if routing_decision else None),
                         "decision_fallback_used": resp_metadata.get("decision_fallback_used", routing_decision.decision_fallback_used if routing_decision else False),
+                        "decision_fallback_reason": resp_metadata.get("decision_fallback_reason") or (routing_decision.decision_fallback_reason if routing_decision else None),
                         "decision_web_search": resp_metadata.get("decision_web_search", routing_decision.needs_web_search if routing_decision else None),
                         "decision_image_processing": resp_metadata.get("decision_image_processing", routing_decision.needs_image_processing if routing_decision else None),
                     }
@@ -1337,7 +1408,7 @@ class LLMBot(commands.Bot):
                     else:
                         if status_msg:
                             if len(discord_response) > 2000:
-                                parts = [discord_response[i:i+2000] for i in range(0, len(discord_response), 2000)]
+                                parts = chunk_discord_message(discord_response, max_len=2000)
                                 await status_msg.edit(content=parts[0])
                                 for part in parts[1:]:
                                     await message.channel.send(part)
@@ -1345,7 +1416,7 @@ class LLMBot(commands.Bot):
                                 await status_msg.edit(content=discord_response)
                         else:
                             if len(discord_response) > 2000:
-                                parts = [discord_response[i:i+2000] for i in range(0, len(discord_response), 2000)]
+                                parts = chunk_discord_message(discord_response, max_len=2000)
                                 for part in parts:
                                     await message.channel.send(part)
                             else:
@@ -1443,7 +1514,11 @@ async def info_command(interaction: discord.Interaction):
         embed.add_field(name="🔍 Grounding Used", value=f"**{grounding_used}**", inline=True)
         embed.add_field(name="🖼️ Image Processing Used", value=f"**{image_used}**", inline=True)
         dec_model = info.get("decision_model") or bot.gemini_decision_model
-        dec_fb_suffix = " (fallback)" if info.get("decision_fallback_used") else ""
+        if info.get("decision_fallback_used"):
+            dec_fb_reason = info.get("decision_fallback_reason")
+            dec_fb_suffix = f" *(fallback: {dec_fb_reason})*" if dec_fb_reason else " (fallback)"
+        else:
+            dec_fb_suffix = ""
         embed.add_field(name="🧭 Decision Model", value=f"`{dec_model}`{dec_fb_suffix}", inline=True)
         dec_ws = info.get("decision_web_search")
         dec_img = info.get("decision_image_processing")

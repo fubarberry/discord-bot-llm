@@ -20,6 +20,7 @@ class RoutingDecision:
     decision_model_used: Optional[str] = None
     decision_provider: Optional[str] = None
     decision_fallback_used: bool = False
+    decision_fallback_reason: Optional[str] = None
     raw_response: Optional[str] = None
 
 
@@ -251,6 +252,40 @@ def _build_decision_system_prompt(allow_web_search: bool, has_media: bool) -> st
     )
 
 
+def _extract_decision_error_reason(
+    raw_resp: Optional[str],
+    decision_meta: Optional[Dict[str, Any]] = None,
+    exc: Optional[Exception] = None
+) -> str:
+    """Produces a concise reason string explaining why the decision model failed or fell back."""
+    if decision_meta and decision_meta.get("fallback_reason"):
+        return str(decision_meta["fallback_reason"])
+
+    if exc is not None:
+        msg = f"{type(exc).__name__}: {exc}".strip()
+        return msg[:87] + "..." if len(msg) > 90 else msg
+
+    if raw_resp and raw_resp.startswith("⚠️"):
+        cleaned = raw_resp.lstrip("⚠️").strip().replace("**", "").replace("`", "")
+        lowered = cleaned.lower()
+        if "model not found" in lowered or "404" in lowered:
+            return "404 model not found"
+        if "invalid key" in lowered or "gemini_api_key" in lowered:
+            return "invalid/missing API key"
+        if "rate limit" in lowered or "429" in lowered or "resource_exhausted" in lowered:
+            return "429 rate limit"
+        if "timeout" in lowered or "timed out" in lowered:
+            m = re.search(r"timed out after ([0-9.]+s)", lowered)
+            return f"timeout after {m.group(1)}" if m else "timeout"
+        if "overloaded" in lowered or "503" in lowered or "unavailable" in lowered:
+            return "503 unavailable"
+
+        cleaned = re.sub(r"^Gemini\s*(?:API\s*)?Error(?:\s*\([^)]+\))?:\s*", "", cleaned, flags=re.IGNORECASE).strip()
+        return cleaned[:87] + "..." if len(cleaned) > 90 else (cleaned or "decision model error")
+
+    return "decision model error"
+
+
 async def decide_message_routing(
     prompt: str,
     history: Optional[List[Dict[str, str]]] = None,
@@ -299,11 +334,13 @@ async def decide_message_routing(
 
     tried_gemini_models = set()
     has_gemini_key = bool(os.getenv("GEMINI_API_KEY"))
+    failure_reason: Optional[str] = None if (query_gemini_fn is not None or has_gemini_key) else "GEMINI_API_KEY missing"
 
     # 1. Try Gemini decision model (even when main provider is LMSTUDIO)
     if query_gemini_fn is not None or has_gemini_key:
         decision_meta: Dict[str, Any] = {}
         tried_gemini_models.add(target_decision_model.strip().lower())
+        last_exc: Optional[Exception] = None
         try:
             raw_resp = await gemini_fn(
                 prompt=decision_input,
@@ -316,10 +353,12 @@ async def decide_message_routing(
                 timeout=timeout,
                 fallback_timeout=fallback_timeout,
                 metadata=decision_meta,
-                status_callback=None
+                status_callback=None,
+                max_retries=0
             )
         except Exception as e:
             print(f"Decision model '{target_decision_model}' raised exception: {e}")
+            last_exc = e
             raw_resp = None
 
         if raw_resp and not raw_resp.startswith("⚠️"):
@@ -327,7 +366,12 @@ async def decide_message_routing(
             decision.decision_provider = "GEMINI"
             decision.decision_model_used = decision_meta.get("model") or target_decision_model
             decision.decision_fallback_used = bool(decision_meta.get("fallback_used", False))
+            if decision.decision_fallback_used:
+                decision.decision_fallback_reason = decision_meta.get("fallback_reason") or "transient error"
             return decision
+
+        failure_reason = _extract_decision_error_reason(raw_resp, decision_meta, last_exc)
+        print(f"Decision model '{target_decision_model}' failed ({failure_reason}).")
 
         # If Gemini returned an error (e.g. 404 NOT_FOUND on gemini-decision-1) and fallback wasn't tried yet
         is_key_error = bool(raw_resp and ("Invalid Key" in raw_resp or "GEMINI_API_KEY" in raw_resp))
@@ -351,7 +395,8 @@ async def decide_message_routing(
                     timeout=fallback_timeout,
                     fallback_timeout=fallback_timeout,
                     metadata=fb_meta,
-                    status_callback=None
+                    status_callback=None,
+                    max_retries=0
                 )
             except Exception as e:
                 print(f"Decision fallback model '{target_fallback_model}' raised exception: {e}")
@@ -362,6 +407,7 @@ async def decide_message_routing(
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = target_fallback_model
                 decision.decision_fallback_used = True
+                decision.decision_fallback_reason = failure_reason
                 return decision
 
     # 2. Fall back to active provider if Gemini was unavailable or failed
@@ -386,6 +432,7 @@ async def decide_message_routing(
             decision.decision_provider = "LMSTUDIO"
             decision.decision_model_used = active_model or "local-model"
             decision.decision_fallback_used = True
+            decision.decision_fallback_reason = failure_reason
             return decision
 
     elif provider_upper == "GEMINI" and active_model and (query_gemini_fn is not None or has_gemini_key):
@@ -403,7 +450,8 @@ async def decide_message_routing(
                     timeout=fallback_timeout,
                     fallback_timeout=fallback_timeout,
                     metadata=active_meta,
-                    status_callback=None
+                    status_callback=None,
+                    max_retries=0
                 )
             except Exception as e:
                 print(f"Decision fallback to active Gemini model '{active_model}' raised exception: {e}")
@@ -414,6 +462,7 @@ async def decide_message_routing(
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = active_model
                 decision.decision_fallback_used = True
+                decision.decision_fallback_reason = failure_reason
                 return decision
 
     print("Warning: All decision routing attempts failed; returning None for safe default behavior.")

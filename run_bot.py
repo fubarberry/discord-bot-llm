@@ -1,8 +1,17 @@
 # main.py
 import os
+import sys
 import asyncio
 from dotenv import load_dotenv
 from bot import LLMBot, setup
+
+# Ensure stdout/stderr flush immediately under systemd/journald or non-TTY redirection
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(line_buffering=True)
+    except Exception:
+        pass
 
 async def main():
     """

@@ -276,6 +276,7 @@ async def get_llm_response(
         metadata["decision_model"] = getattr(routing_decision, "decision_model_used", None)
         metadata["decision_provider"] = getattr(routing_decision, "decision_provider", None)
         metadata["decision_fallback_used"] = bool(getattr(routing_decision, "decision_fallback_used", False))
+        metadata["decision_fallback_reason"] = getattr(routing_decision, "decision_fallback_reason", None)
         metadata["decision_web_search"] = bool(getattr(routing_decision, "needs_web_search", False))
         metadata["decision_image_processing"] = bool(getattr(routing_decision, "needs_image_processing", False))
         metadata["decision_search_query"] = getattr(routing_decision, "search_query", None)

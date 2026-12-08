@@ -185,7 +185,7 @@ from llm_client import (
 import llm_client_gemini
 from search_agent import run_search_augmented_generation
 import bot as bot_module
-from bot import LLMBot, decision_model_command, grounding_command, info_command, setup
+from bot import LLMBot, chunk_discord_message, decision_model_command, grounding_command, info_command, setup
 
 
 class TestDecisionParsingAndFormatting(unittest.TestCase):
@@ -278,6 +278,7 @@ class TestDecideMessageRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(captured_calls), 1)
         self.assertEqual(captured_calls[0]["model_name"], "gemini-decision-1")
         self.assertEqual(captured_calls[0]["temperature"], 0.0)
+        self.assertEqual(captured_calls[0]["max_retries"], 0)
         self.assertEqual(captured_calls[0]["fallback_model"], "gemini-2.5-flash-lite")
         self.assertTrue(decision.needs_web_search)
         self.assertEqual(decision.search_query, "python 3.14 release date")
@@ -312,6 +313,7 @@ class TestDecideMessageRouting(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(decision.needs_image_processing)
         self.assertEqual(decision.decision_model_used, "gemini-2.5-flash-lite")
         self.assertTrue(decision.decision_fallback_used)
+        self.assertEqual(decision.decision_fallback_reason, "404 model not found")
 
     async def test_falls_back_to_lmstudio_when_no_gemini_api_key(self):
         lms_calls = []
@@ -340,8 +342,66 @@ class TestDecideMessageRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decision.decision_provider, "LMSTUDIO")
         self.assertEqual(decision.decision_model_used, "my-local-model")
         self.assertTrue(decision.decision_fallback_used)
+        self.assertEqual(decision.decision_fallback_reason, "GEMINI_API_KEY missing")
         self.assertTrue(decision.needs_web_search)
         self.assertEqual(decision.search_query, "weather in seattle")
+
+    async def test_decision_fallback_reason_400_and_info_display(self):
+        async def mock_gemini(**kwargs):
+            if kwargs["model_name"] == "gemini-decision-1":
+                return "⚠️ **Gemini API Error**: 400 INVALID_ARGUMENT: Developer instruction is not enabled"
+            return '{"web_search": false, "search_query": null, "image_processing": false}'
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
+            decision = await decide_message_routing(
+                prompt="Hi there",
+                media_context={"has_any_media_candidates": False},
+                allow_web_search=True,
+                decision_model="gemini-decision-1",
+                fallback_model="gemini-2.5-flash-lite",
+                active_provider="GEMINI",
+                query_gemini_fn=mock_gemini,
+            )
+
+        self.assertIsNotNone(decision)
+        self.assertTrue(decision.decision_fallback_used)
+        self.assertEqual(
+            decision.decision_fallback_reason,
+            "400 INVALID_ARGUMENT: Developer instruction is not enabled"
+        )
+
+        with patch.object(LLMBot, "load_settings", return_value={"llm_provider": "GEMINI"}), \
+             patch.object(LLMBot, "load_prompts", return_value={"default": "Helpful."}), \
+             patch.object(LLMBot, "load_banned_words", return_value=[]):
+            bot = LLMBot()
+
+        bot.last_response_info = {
+            "provider": "GEMINI",
+            "model": "gemini-4-hydrogen",
+            "temperature": 0.7,
+            "grounding_mode": "google",
+            "grounding_enabled": True,
+            "grounding_used": False,
+            "system_prompt": "Helpful.",
+            "prompt_name": "default",
+            "random_mode": False,
+            "image_processing_used": False,
+            "decision_model": decision.decision_model_used,
+            "decision_fallback_used": decision.decision_fallback_used,
+            "decision_fallback_reason": decision.decision_fallback_reason,
+            "decision_web_search": False,
+            "decision_image_processing": False,
+        }
+        interaction = MagicMock()
+        interaction.client = bot
+        interaction.response.send_message = AsyncMock()
+        await info_command.callback(interaction)
+        embed = interaction.response.send_message.call_args[1]["embed"]
+        fields = {f.name: f.value for f in embed.fields}
+        self.assertEqual(
+            fields["🧭 Decision Model"],
+            "`gemini-2.5-flash-lite` *(fallback: 400 INVALID_ARGUMENT: Developer instruction is not enabled)*"
+        )
 
     async def test_short_circuits_when_no_web_search_and_no_media(self):
         called = False
@@ -1006,6 +1066,85 @@ class TestGroundingModes(unittest.IsolatedAsyncioTestCase):
         embed2 = interaction.response.send_message.call_args[1]["embed"]
         fields2 = {f.name: f.value for f in embed2.fields}
         self.assertEqual(fields2["🔄 Fallback Used"], "**No** *(recovered after 1 retry)*")
+
+
+class TestDiscordMessageChunking(unittest.IsolatedAsyncioTestCase):
+
+    def test_short_message_unchanged(self):
+        msg = "Hello world!\n\n-# Source: [Example](<https://example.com>)"
+        self.assertEqual(chunk_discord_message(msg, max_len=2000), [msg])
+
+    def test_keeps_source_block_intact_on_boundary(self):
+        body = "Here is the detailed answer. " * 62  # ~1798 chars
+        s1 = "-# Source: [Site One](<https://vertexaisearch.cloud.google.com/grounding-api-redirect/" + ("a" * 350) + ">)"
+        s2 = "-# Source: [Site Two](<https://vertexaisearch.cloud.google.com/grounding-api-redirect/" + ("b" * 350) + ">)"
+        s3 = "-# Source: [Site Three](<https://vertexaisearch.cloud.google.com/grounding-api-redirect/" + ("c" * 350) + ">)"
+        full = f"{body.strip()}\n\n{s1}\n{s2}\n{s3}"
+
+        parts = chunk_discord_message(full, max_len=2000)
+        self.assertEqual(len(parts), 2)
+        for p in parts:
+            self.assertLessEqual(len(p), 2000)
+        self.assertNotIn("-# Source:", parts[0])
+        self.assertIn(s1, parts[1])
+        self.assertIn(s2, parts[1])
+        self.assertIn(s3, parts[1])
+
+    def test_splits_between_long_source_lines_without_breaking_links(self):
+        body = "Short summary.\n\n"
+        sources = [
+            f"-# Source: [Site {i}](<https://vertexaisearch.cloud.google.com/grounding-api-redirect/{chr(97+i) * 420}>)"
+            for i in range(5)
+        ]
+        full = body + "\n".join(sources)
+
+        parts = chunk_discord_message(full, max_len=2000)
+        self.assertGreaterEqual(len(parts), 2)
+        for p in parts:
+            self.assertLessEqual(len(p), 2000)
+        joined = "\n".join(parts)
+        for src in sources:
+            # Every single source line must appear intact inside a single chunk
+            self.assertTrue(any(src in p for p in parts), f"Source broken across chunks: {src[:60]}")
+            self.assertIn(src, joined)
+
+    def test_does_not_split_inline_markdown_link(self):
+        prefix = ("word " * 395).strip()  # ~1974 chars
+        link = "[Wikipedia - Python Programming](<https://en.wikipedia.org/wiki/Python_(programming_language)>)"
+        full = f"{prefix} {link} and more text after."
+
+        parts = chunk_discord_message(full, max_len=2000)
+        self.assertEqual(len(parts), 2)
+        for p in parts:
+            self.assertLessEqual(len(p), 2000)
+        self.assertIn(link, parts[1])
+
+    def test_hard_splits_unbreakable_token(self):
+        long_token = "A" * 4500
+        parts = chunk_discord_message(long_token, max_len=2000)
+        self.assertEqual([len(p) for p in parts], [2000, 2000, 500])
+
+    async def test_send_via_webhook_uses_smart_chunking(self):
+        with patch.object(LLMBot, "load_settings", return_value={"llm_provider": "GEMINI"}), \
+             patch.object(LLMBot, "load_prompts", return_value={"default": "Helpful."}), \
+             patch.object(LLMBot, "load_banned_words", return_value=[]):
+            bot = LLMBot()
+
+        webhook = MagicMock()
+        webhook.send = AsyncMock()
+        bot.get_webhook_for_channel = AsyncMock(return_value=(webhook, None))
+
+        body = "Answer line. " * 145  # ~1885 chars
+        source_line = "-# Source: [Long Google Source](<https://vertexaisearch.cloud.google.com/grounding-api-redirect/" + ("x" * 260) + ">)"
+        content = f"{body.strip()}\n\n{source_line}"
+
+        channel = MagicMock()
+        ok = await bot.send_via_webhook(channel=channel, content=content, username="Bot", avatar_url="https://example.com/a.png")
+        self.assertTrue(ok)
+        self.assertEqual(webhook.send.call_count, 2)
+        sent_chunks = [c.kwargs["content"] for c in webhook.send.call_args_list]
+        self.assertTrue(all(len(c) <= 2000 for c in sent_chunks))
+        self.assertIn(source_line, sent_chunks[1])
 
 
 if __name__ == "__main__":
