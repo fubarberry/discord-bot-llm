@@ -3,14 +3,23 @@ import os
 import json
 import re
 import time
+import base64
 import inspect
 import asyncio
 import urllib.parse
+from dataclasses import dataclass
 from typing import List, Dict, Optional, Any, Callable, Awaitable, Tuple, Union
 
 DEFAULT_PRIMARY_RETRIES = 2
 PRIMARY_RETRY_BACKOFFS = (0.5, 1.5)
 GEMINI_DECISIONS_API_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
+GEMINI_GENERATE_CONTENT_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+DEFAULT_GEMINI_IMAGE_MODEL = "gemini-nano-banana-3"
+MAX_IMAGE_GENERATION_SIZE = "1K"
+MAX_IMAGE_GENERATION_INPUT_IMAGES = 2
+DEFAULT_IMAGE_THINKING_LEVEL = "minimal"
+VALID_IMAGE_THINKING_LEVELS = ("minimal", "medium", "high")
+DEFAULT_IMAGE_GENERATION_TIMEOUT = 90.0
 
 try:
     import aiohttp
@@ -840,4 +849,367 @@ async def get_gemini_decisions_response(
     except Exception as exc:
         print(f"Gemini Decisions API Exception ({clean_model}): {exc}")
         return _format_gemini_error(exc, clean_model, active_timeout)
+
+
+@dataclass
+class ImageGenerationResult:
+    """Result from a Gemini image generation or editing request."""
+    image_bytes: Optional[bytes] = None
+    mime_type: str = "image/png"
+    text: Optional[str] = None
+    model_used: Optional[str] = None
+    image_size: str = MAX_IMAGE_GENERATION_SIZE
+    thinking_level: str = DEFAULT_IMAGE_THINKING_LEVEL
+    transparent_background: bool = False
+    error: Optional[str] = None
+
+    @property
+    def success(self) -> bool:
+        return bool(self.image_bytes) and not self.error
+
+
+def normalize_image_thinking_level(level: Optional[str]) -> str:
+    """Normalizes image generation thinking level to 'minimal', 'medium', or 'high' (default: 'minimal')."""
+    if not level or not isinstance(level, str):
+        return DEFAULT_IMAGE_THINKING_LEVEL
+    cleaned = level.strip().lower()
+    if cleaned in VALID_IMAGE_THINKING_LEVELS:
+        return cleaned
+    return DEFAULT_IMAGE_THINKING_LEVEL
+
+
+def cap_image_generation_size(size: Optional[str]) -> str:
+    """Enforces the hard 1K resolution cap for image generation."""
+    # Always cap at 1K regardless of requested higher resolution (2K, 4K, 8K, etc.)
+    return MAX_IMAGE_GENERATION_SIZE
+
+
+def _model_supports_transparent_background(model_name: str) -> bool:
+    """Returns True if the model supports native RGBA transparent background via imageConfig.background."""
+    normalized = (model_name or "").strip().lower()
+    if normalized.startswith("models/"):
+        normalized = normalized[len("models/"):]
+    return "nano-banana-3" in normalized
+
+
+def _model_supports_image_thinking_level(model_name: str) -> bool:
+    """Returns True if the image model supports thinkingConfig.thinkingLevel."""
+    normalized = (model_name or "").strip().lower()
+    if normalized.startswith("models/"):
+        normalized = normalized[len("models/"):]
+    return "nano-banana-3" in normalized or "gemini-3" in normalized or "gemini-4" in normalized
+
+
+def _get_default_image_model() -> str:
+    """Reads gemini_image_model from settings.json or falls back to env/default."""
+    try:
+        with open("settings.json", "r") as f:
+            data = json.load(f)
+            if "gemini_image_model" in data and data["gemini_image_model"]:
+                return str(data["gemini_image_model"])
+    except Exception:
+        pass
+    return os.getenv("GEMINI_IMAGE_MODEL", DEFAULT_GEMINI_IMAGE_MODEL)
+
+
+def _extract_image_from_generate_content_response(data: Dict[str, Any]) -> Tuple[Optional[bytes], str, Optional[str], Optional[str]]:
+    """
+    Extracts the first generated image, mime type, optional non-thought caption text, and finish reason
+    from a Gemini REST generateContent response dict.
+    """
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        block_reason = None
+        prompt_fb = data.get("promptFeedback")
+        if isinstance(prompt_fb, dict):
+            block_reason = prompt_fb.get("blockReason")
+        return None, "image/png", None, str(block_reason) if block_reason else None
+
+    first = candidates[0] if isinstance(candidates[0], dict) else {}
+    finish_reason = first.get("finishReason")
+    content = first.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+
+    image_bytes: Optional[bytes] = None
+    mime_type = "image/png"
+    text_pieces: List[str] = []
+
+    if isinstance(parts, list):
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if part.get("thought") is True:
+                continue
+            inline = part.get("inlineData") or part.get("inline_data")
+            if isinstance(inline, dict) and inline.get("data") and image_bytes is None:
+                try:
+                    raw_data = inline["data"]
+                    if isinstance(raw_data, bytes):
+                        image_bytes = raw_data
+                    else:
+                        image_bytes = base64.b64decode(raw_data)
+                    mime_type = inline.get("mimeType") or inline.get("mime_type") or "image/png"
+                except Exception as exc:
+                    print(f"Error decoding generated image base64 data: {exc}")
+            txt = part.get("text")
+            if isinstance(txt, str) and txt.strip():
+                text_pieces.append(txt.strip())
+
+    caption = "\n".join(text_pieces).strip() if text_pieces else None
+    return image_bytes, mime_type, caption, str(finish_reason) if finish_reason else None
+
+
+async def generate_gemini_image(
+    prompt: str,
+    input_image: Optional[Any] = None,
+    input_images: Optional[List[Dict[str, Any]]] = None,
+    model_name: Optional[str] = None,
+    thinking_level: Optional[str] = None,
+    image_size: Optional[str] = None,
+    transparent_background: bool = False,
+    timeout: Optional[float] = DEFAULT_IMAGE_GENERATION_TIMEOUT,
+    api_key: Optional[str] = None,
+) -> ImageGenerationResult:
+    """
+    Generates or edits an image using the Gemini REST generateContent API (default: gemini-nano-banana-3).
+
+    Enforces:
+    - Hard 1K max resolution cap.
+    - Default 'minimal' thinking level (configurable).
+    - Up to MAX_IMAGE_GENERATION_INPUT_IMAGES (2) input images maximum (no conversation history).
+    - Optional native alpha transparency (RGBA PNG) on Nano Banana 3.
+    """
+    clean_model = (model_name or _get_default_image_model() or DEFAULT_GEMINI_IMAGE_MODEL).strip()
+    if clean_model.lower().startswith("models/"):
+        clean_model = clean_model[len("models/"):]
+
+    capped_size = cap_image_generation_size(image_size)
+    active_thinking = normalize_image_thinking_level(thinking_level)
+
+    # Hard structural guard: allow at most MAX_IMAGE_GENERATION_INPUT_IMAGES (2) input images
+    normalized_images: List[Dict[str, Any]] = []
+    if input_images is not None:
+        if isinstance(input_images, (list, tuple)):
+            normalized_images.extend(img for img in input_images if img is not None)
+        else:
+            normalized_images.append(input_images)
+    if input_image is not None:
+        if isinstance(input_image, (list, tuple)):
+            normalized_images.extend(img for img in input_image if img is not None)
+        else:
+            normalized_images.append(input_image)
+
+    if len(normalized_images) > MAX_IMAGE_GENERATION_INPUT_IMAGES:
+        return ImageGenerationResult(
+            model_used=clean_model,
+            image_size=capped_size,
+            thinking_level=active_thinking,
+            transparent_background=bool(transparent_background),
+            error=(
+                f"⚠️ **Image Editing Limit**: At most **{MAX_IMAGE_GENERATION_INPUT_IMAGES}** input images "
+                f"can be submitted for image generation/editing (received **{len(normalized_images)}**)."
+            ),
+        )
+
+    resolved_key = api_key or os.getenv("GEMINI_API_KEY")
+    if not resolved_key:
+        print("Error: GEMINI_API_KEY not found in .env file.")
+        return ImageGenerationResult(
+            model_used=clean_model,
+            image_size=capped_size,
+            thinking_level=active_thinking,
+            transparent_background=bool(transparent_background),
+            error="⚠️ **Gemini Configuration Error**: The `GEMINI_API_KEY` is missing. Please ask the bot administrator to configure it.",
+        )
+
+    if aiohttp is None:
+        return ImageGenerationResult(
+            model_used=clean_model,
+            image_size=capped_size,
+            thinking_level=active_thinking,
+            transparent_background=bool(transparent_background),
+            error="⚠️ **Gemini Client Error**: `aiohttp` is not installed, so image generation cannot run.",
+        )
+
+    effective_prompt = (prompt or "").strip()
+    if not effective_prompt:
+        return ImageGenerationResult(
+            model_used=clean_model,
+            image_size=capped_size,
+            thinking_level=active_thinking,
+            transparent_background=bool(transparent_background),
+            error="⚠️ **Image Generation Error**: Please provide a prompt describing the image to generate or edit.",
+        )
+
+    if transparent_background and not re.search(r"\b(transparent|translucent|alpha|cutout|no background|remove(?: the)? background)\b", effective_prompt, re.IGNORECASE):
+        effective_prompt = f"{effective_prompt}\n\nRender with a transparent background (RGBA PNG alpha channel)."
+
+    parts: List[Dict[str, Any]] = []
+    for img in normalized_images:
+        img_bytes = img.get("data") if isinstance(img, dict) else None
+        if not isinstance(img_bytes, (bytes, bytearray)) or not img_bytes:
+            return ImageGenerationResult(
+                model_used=clean_model,
+                image_size=capped_size,
+                thinking_level=active_thinking,
+                transparent_background=bool(transparent_background),
+                error="⚠️ **Image Editing Error**: One of the submitted input images could not be read.",
+            )
+        parts.append({
+            "inlineData": {
+                "mimeType": img.get("mime_type", "image/png"),
+                "data": base64.b64encode(bytes(img_bytes)).decode("ascii"),
+            }
+        })
+    parts.append({"text": effective_prompt})
+
+    image_config: Dict[str, Any] = {"imageSize": capped_size}
+    if transparent_background and _model_supports_transparent_background(clean_model):
+        image_config["background"] = "transparent"
+
+    generation_config: Dict[str, Any] = {
+        "responseModalities": ["TEXT", "IMAGE"],
+        "imageConfig": image_config,
+    }
+    if _model_supports_image_thinking_level(clean_model):
+        generation_config["thinkingConfig"] = {
+            "thinkingLevel": active_thinking.upper(),
+        }
+
+    payload: Dict[str, Any] = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": generation_config,
+    }
+
+    url = GEMINI_GENERATE_CONTENT_API_URL_TEMPLATE.format(model=urllib.parse.quote(clean_model, safe=""))
+    headers = {
+        "x-goog-api-key": resolved_key,
+        "Content-Type": "application/json",
+    }
+    active_timeout = timeout if (timeout and timeout > 0) else DEFAULT_IMAGE_GENERATION_TIMEOUT
+    client_timeout = aiohttp.ClientTimeout(total=active_timeout)
+
+    mode_str = f"edit ({len(normalized_images)} image(s))" if normalized_images else "generate"
+    print(
+        f"Sending image {mode_str} request to Gemini API "
+        f"(Model: {clean_model}, Size: {capped_size}, Thinking: {active_thinking}, Transparent: {bool(transparent_background)})..."
+    )
+
+    try:
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+            for attempt in range(2):
+                async with session.post(url, headers=headers, json=payload) as resp:
+                    resp_text = await resp.text()
+                    if resp.status >= 400:
+                        err_msg = f"{resp.status}: {resp_text}"
+                        try:
+                            err_json = json.loads(resp_text)
+                            err_obj = err_json.get("error", {}) if isinstance(err_json, dict) else {}
+                            status_str = err_obj.get("status", "")
+                            message_str = err_obj.get("message", "")
+                            if status_str or message_str:
+                                err_msg = f"{resp.status} {status_str}: {message_str}".strip()
+                        except Exception:
+                            pass
+
+                        # On HTTP 400 for an unsupported optional config field (e.g. older selected image model),
+                        # strip only the rejected optional field(s) and retry once.
+                        if resp.status == 400 and attempt == 0:
+                            lowered_err = err_msg.lower()
+                            modified = False
+                            gen_cfg = payload.get("generationConfig", {})
+                            img_cfg = gen_cfg.get("imageConfig")
+                            if isinstance(img_cfg, dict):
+                                removed_sub = False
+                                if "background" in img_cfg and "background" in lowered_err:
+                                    img_cfg.pop("background", None)
+                                    modified = True
+                                    removed_sub = True
+                                if "imageSize" in img_cfg and ("imagesize" in lowered_err or "image_size" in lowered_err):
+                                    img_cfg.pop("imageSize", None)
+                                    modified = True
+                                    removed_sub = True
+                                if not removed_sub and ("imageconfig" in lowered_err or "image_config" in lowered_err):
+                                    gen_cfg.pop("imageConfig", None)
+                                    modified = True
+                                if isinstance(gen_cfg.get("imageConfig"), dict) and not gen_cfg["imageConfig"]:
+                                    gen_cfg.pop("imageConfig", None)
+                            if "thinkingConfig" in gen_cfg and any(
+                                k in lowered_err for k in ("thinking", "thinkinglevel", "thinking_level", "thinking_config")
+                            ):
+                                gen_cfg.pop("thinkingConfig", None)
+                                modified = True
+                            if modified:
+                                print(f"Gemini image model '{clean_model}' rejected optional config ({err_msg}); retrying with compatible config...")
+                                continue
+
+                        print(f"Gemini Image API HTTP Error ({clean_model}): {err_msg}")
+                        return ImageGenerationResult(
+                            model_used=clean_model,
+                            image_size=capped_size,
+                            thinking_level=active_thinking,
+                            transparent_background=bool(transparent_background),
+                            error=_format_gemini_error(Exception(err_msg), clean_model, active_timeout),
+                        )
+
+                    data = json.loads(resp_text)
+                    if not isinstance(data, dict):
+                        return ImageGenerationResult(
+                            model_used=clean_model,
+                            image_size=capped_size,
+                            thinking_level=active_thinking,
+                            transparent_background=bool(transparent_background),
+                            error=f"⚠️ **Gemini Image Error**: Unexpected response type: {type(data).__name__}",
+                        )
+
+                    out_bytes, out_mime, out_text, finish_reason = _extract_image_from_generate_content_response(data)
+                    if not out_bytes:
+                        detail = out_text or (f"Finish reason: {finish_reason}" if finish_reason else "No image returned by the model.")
+                        print(f"Gemini Image API returned no image ({clean_model}): {detail}")
+                        return ImageGenerationResult(
+                            text=out_text,
+                            model_used=clean_model,
+                            image_size=capped_size,
+                            thinking_level=active_thinking,
+                            transparent_background=bool(transparent_background),
+                            error=f"⚠️ **Image Generation Failed**: {detail}",
+                        )
+
+                    print(f"Successfully generated image from Gemini API ({clean_model}, {len(out_bytes)} bytes, {out_mime}).")
+                    return ImageGenerationResult(
+                        image_bytes=out_bytes,
+                        mime_type=out_mime,
+                        text=out_text,
+                        model_used=clean_model,
+                        image_size=capped_size,
+                        thinking_level=active_thinking,
+                        transparent_background=bool(transparent_background),
+                        error=None,
+                    )
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        print(f"Gemini Image API Timeout ({clean_model}): {exc}")
+        return ImageGenerationResult(
+            model_used=clean_model,
+            image_size=capped_size,
+            thinking_level=active_thinking,
+            transparent_background=bool(transparent_background),
+            error=_format_gemini_error(exc, clean_model, active_timeout),
+        )
+    except Exception as exc:
+        print(f"Gemini Image API Exception ({clean_model}): {exc}")
+        return ImageGenerationResult(
+            model_used=clean_model,
+            image_size=capped_size,
+            thinking_level=active_thinking,
+            transparent_background=bool(transparent_background),
+            error=_format_gemini_error(exc, clean_model, active_timeout),
+        )
+
+    return ImageGenerationResult(
+        model_used=clean_model,
+        image_size=capped_size,
+        thinking_level=active_thinking,
+        transparent_background=bool(transparent_background),
+        error="⚠️ **Image Generation Failed**: No response received from the model.",
+    )
 

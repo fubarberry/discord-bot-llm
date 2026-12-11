@@ -1144,7 +1144,74 @@ class TestDiscordMessageChunking(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(webhook.send.call_count, 2)
         sent_chunks = [c.kwargs["content"] for c in webhook.send.call_args_list]
         self.assertTrue(all(len(c) <= 2000 for c in sent_chunks))
+        self.assertTrue(all(c.kwargs.get("wait") is True for c in webhook.send.call_args_list))
         self.assertIn(source_line, sent_chunks[1])
+
+    async def test_send_via_webhook_waits_per_chunk_to_preserve_order_with_sources_last(self):
+        with patch.object(LLMBot, "load_settings", return_value={"llm_provider": "GEMINI"}), \
+             patch.object(LLMBot, "load_prompts", return_value={"default": "Helpful."}), \
+             patch.object(LLMBot, "load_banned_words", return_value=[]):
+            bot = LLMBot()
+
+        webhook = MagicMock()
+        webhook.send = AsyncMock()
+        bot.get_webhook_for_channel = AsyncMock(return_value=(webhook, None))
+
+        part_one = ("First two thirds of the summary. " * 55).strip()  # ~1815 chars
+        part_two = ("Final third of the summary. " * 32).strip()       # ~896 chars
+        sources = "\n".join(
+            f"-# Source: [Site {i}](<https://vertexaisearch.cloud.google.com/grounding-api-redirect/{chr(97+i) * 320}>)"
+            for i in range(4)
+        )
+        content = f"{part_one}\n\n{part_two}\n\n{sources}\n-# System prompt: american"
+
+        channel = MagicMock()
+        ok = await bot.send_via_webhook(channel=channel, content=content, username="Bot", avatar_url="https://example.com/a.png")
+        self.assertTrue(ok)
+        self.assertEqual(webhook.send.call_count, 3)
+
+        calls = webhook.send.call_args_list
+        self.assertTrue(all(c.kwargs.get("wait") is True for c in calls))
+        sent_chunks = [c.kwargs["content"] for c in calls]
+        self.assertIn("First two thirds of the summary.", sent_chunks[0])
+        self.assertNotIn("-# Source:", sent_chunks[0])
+        self.assertIn("Final third of the summary.", sent_chunks[1])
+        self.assertNotIn("-# Source:", sent_chunks[1])
+        self.assertTrue(sent_chunks[2].startswith("-# Source:"))
+        self.assertIn("-# System prompt: american", sent_chunks[2])
+
+    def test_mid_response_sources_are_consolidated_to_end_before_chunking(self):
+        first_part = ("First section of the summary. " * 60).strip()  # ~1800 chars
+        mid_sources = (
+            "-# Source: [Site One](<https://example.com/one>)\n"
+            "-# Source: [Site Two](<https://example.com/two>)"
+        )
+        final_part = ("Final section of the summary. " * 30).strip()  # ~900 chars
+        content = f"{first_part}\n\n{mid_sources}\n\n{final_part}\n\n-# System prompt: american"
+
+        parts = chunk_discord_message(content, max_len=2000)
+        self.assertEqual(len(parts), 2)
+        self.assertNotIn("-# Source:", parts[0])
+        self.assertIn("Final section of the summary.", parts[1])
+        # Sources must appear AFTER the final section and ABOVE the system prompt footer
+        final_idx = parts[1].index("Final section of the summary.")
+        src1_idx = parts[1].index("-# Source: [Site One](<https://example.com/one>)")
+        src2_idx = parts[1].index("-# Source: [Site Two](<https://example.com/two>)")
+        footer_idx = parts[1].index("-# System prompt: american")
+        self.assertLess(final_idx, src1_idx)
+        self.assertLess(src1_idx, src2_idx)
+        self.assertLess(src2_idx, footer_idx)
+
+    def test_code_block_source_example_not_moved(self):
+        content = (
+            "Here is how citations look:\n"
+            "```markdown\n"
+            "-# Source: [Example](<https://example.com>)\n"
+            "```\n"
+            "And here is the rest of the explanation."
+        )
+        parts = chunk_discord_message(content, max_len=2000)
+        self.assertEqual(parts, [content])
 
 
 class TestGeminiDecisionsAPI(unittest.IsolatedAsyncioTestCase):

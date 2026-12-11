@@ -21,11 +21,40 @@ class RoutingDecision:
     needs_web_search: bool = False
     search_query: Optional[str] = None
     needs_image_processing: bool = False
+    needs_image_generation: bool = False
+    wants_transparent_background: bool = False
     decision_model_used: Optional[str] = None
     decision_provider: Optional[str] = None
     decision_fallback_used: bool = False
     decision_fallback_reason: Optional[str] = None
     raw_response: Optional[str] = None
+
+
+_TRANSPARENCY_REQUEST_RE = re.compile(
+    r"\b("
+    r"transparent\s+background|"
+    r"partially\s+transparent|"
+    r"semi[- ]?transparent|"
+    r"transparent\s+png|"
+    r"transparent\s+image|"
+    r"with\s+transparency|"
+    r"alpha\s+channel|"
+    r"alpha\s+transparency|"
+    r"remove\s+(?:the\s+)?background|"
+    r"no\s+background|"
+    r"clear\s+background|"
+    r"translucent\s+background|"
+    r"make\s+(?:the\s+)?background\s+transparent"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def prompt_requests_transparency(prompt: Optional[str]) -> bool:
+    """Detects explicit natural-language requests for transparent or partially transparent PNG output."""
+    if not prompt or not isinstance(prompt, str):
+        return False
+    return bool(_TRANSPARENCY_REQUEST_RE.search(prompt))
 
 
 def get_default_decision_model() -> str:
@@ -147,10 +176,12 @@ def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
 def parse_routing_decision(
     raw_text: str,
     allow_web_search: bool = True,
-    has_media: bool = False
+    has_media: bool = False,
+    allow_image_generation: bool = True,
 ) -> RoutingDecision:
     """
-    Parses the decision model's output into a RoutingDecision, enforcing web-search and media invariants.
+    Parses the decision model's output into a RoutingDecision, enforcing web-search, media,
+    and image-generation invariants.
     """
     raw_str = raw_text or ""
     parsed_dict = _extract_json_object(raw_str)
@@ -158,6 +189,8 @@ def parse_routing_decision(
     needs_web_search = False
     search_query: Optional[str] = None
     needs_image_processing = has_media
+    needs_image_generation = False
+    wants_transparent_background = False
 
     if parsed_dict is not None:
         ws_key = next(
@@ -181,6 +214,20 @@ def parse_routing_decision(
         if img_key is not None:
             needs_image_processing = _coerce_bool(parsed_dict[img_key], default=has_media)
 
+        gen_key = next(
+            (k for k in ("image_generation", "needs_image_generation", "generate_image", "image_edit") if k in parsed_dict),
+            None
+        )
+        if gen_key is not None:
+            needs_image_generation = _coerce_bool(parsed_dict[gen_key], default=False)
+
+        trans_key = next(
+            (k for k in ("transparent_background", "wants_transparent_background", "transparent", "alpha") if k in parsed_dict),
+            None
+        )
+        if trans_key is not None:
+            wants_transparent_background = _coerce_bool(parsed_dict[trans_key], default=False)
+
         # If a non-empty search query was returned without explicit web_search=false, treat as search needed
         if ws_key is None and search_query:
             needs_web_search = True
@@ -202,6 +249,14 @@ def parse_routing_decision(
             # Default safely so images are not silently dropped on unparseable output
             needs_image_processing = has_media
 
+        gen_match = re.search(r"IMAGE_GENERATION\s*:\s*(true|false|yes|no)", raw_str, re.IGNORECASE)
+        if gen_match:
+            needs_image_generation = _coerce_bool(gen_match.group(1), default=False)
+
+        trans_match = re.search(r"TRANSPARENT(?:_BACKGROUND)?\s*:\s*(true|false|yes|no)", raw_str, re.IGNORECASE)
+        if trans_match:
+            wants_transparent_background = _coerce_bool(trans_match.group(1), default=False)
+
     # Enforce invariants
     if not allow_web_search:
         needs_web_search = False
@@ -212,15 +267,27 @@ def parse_routing_decision(
     if not has_media:
         needs_image_processing = False
 
+    if not allow_image_generation:
+        needs_image_generation = False
+        wants_transparent_background = False
+    elif not needs_image_generation:
+        wants_transparent_background = False
+
     return RoutingDecision(
         needs_web_search=needs_web_search,
         search_query=search_query,
         needs_image_processing=needs_image_processing,
+        needs_image_generation=needs_image_generation,
+        wants_transparent_background=wants_transparent_background,
         raw_response=raw_str
     )
 
 
-def _build_decision_system_prompt(allow_web_search: bool, has_media: bool) -> str:
+def _build_decision_system_prompt(
+    allow_web_search: bool,
+    has_media: bool,
+    allow_image_generation: bool = False,
+) -> str:
     """Builds the system instruction for the decision routing model."""
     ws_rule = (
         "- web_search: true if answering the user's prompt requires real-time information, current events, "
@@ -245,18 +312,40 @@ def _build_decision_system_prompt(allow_web_search: bool, has_media: bool) -> st
         else "- image_processing: MUST be false because no image or media candidates are present.\n"
     )
 
+    if allow_image_generation:
+        gen_rule = (
+            "- image_generation: true ONLY if the user is explicitly asking to generate, create, draw, render, "
+            "design, or make a new image, OR asking to edit, modify, restyle, or remove the background from an "
+            "attached/replied-to image. Otherwise false (describing/analyzing/reading an image is image_processing, NOT image_generation).\n"
+            "- transparent_background: true if image_generation is true AND the user asks for a transparent or "
+            "partially transparent background, alpha transparency, background removal, no background, or an isolated "
+            "cutout/sticker/icon on transparency. Otherwise false.\n"
+        )
+        schema = (
+            '{"web_search": true/false, "search_query": "concise query or null", '
+            '"image_processing": true/false, "image_generation": true/false, "transparent_background": true/false}'
+        )
+    else:
+        gen_rule = ""
+        schema = '{"web_search": true/false, "search_query": "concise query or null", "image_processing": true/false}'
+
     return (
         "You are an AI routing decision model. Your job is to decide whether a user message requires "
-        "web search and/or image processing.\n"
+        "web search, image processing, and/or image generation/editing.\n"
         "Respond strictly with a single valid JSON object and nothing else (no markdown, no explanation) in this exact schema:\n"
-        '{"web_search": true/false, "search_query": "concise query or null", "image_processing": true/false}\n\n'
+        f"{schema}\n\n"
         "Rules:\n"
         f"{ws_rule}"
         f"{img_rule}"
+        f"{gen_rule}"
     )
 
 
-def _build_decisions_api_questions(allow_web_search: bool, has_media: bool) -> Dict[str, Dict[str, Any]]:
+def _build_decisions_api_questions(
+    allow_web_search: bool,
+    has_media: bool,
+    allow_image_generation: bool = False,
+) -> Dict[str, Dict[str, Any]]:
     """Builds the structured `noul` (yes/no) question map for the Gemini Decisions API."""
     questions: Dict[str, Dict[str, Any]] = {}
 
@@ -299,6 +388,44 @@ def _build_decisions_api_questions(allow_web_search: bool, has_media: bool) -> D
             },
         }
 
+    if allow_image_generation:
+        questions["image_generation"] = {
+            "type": "noul",
+            "instructions": (
+                "Is the user explicitly asking the bot to generate, create, draw, render, or make a new image, "
+                "or to edit, modify, restyle, or remove the background from an attached/replied-to image?"
+            ),
+            "criteria": {
+                "true_description": (
+                    "The user explicitly asks to generate, create, draw, paint, render, design, or make an image, "
+                    "illustration, icon, logo, or sticker, OR asks to edit, modify, alter, restyle, or remove the "
+                    "background from an existing attached or replied-to image."
+                ),
+                "false_description": (
+                    "Normal text chat, questions, summaries, coding, ASCII art, or asking to describe, read, "
+                    "identify, or fact-check an image without generating or editing an image."
+                ),
+            },
+        }
+        questions["transparent_background"] = {
+            "type": "noul",
+            "instructions": (
+                "If the user is asking to generate or edit an image, are they asking for a transparent or "
+                "partially transparent background, alpha transparency, background removal, no background, "
+                "or an isolated cutout/sticker with transparency?"
+            ),
+            "criteria": {
+                "true_description": (
+                    "The user asks for a transparent background, partially transparent or translucent PNG/image "
+                    "with alpha channel, removing the background, no background, or an isolated cutout/sticker/icon."
+                ),
+                "false_description": (
+                    "The user wants a normal opaque image with a regular scene or solid background, "
+                    "or is not asking to generate or edit an image."
+                ),
+            },
+        }
+
     return questions
 
 
@@ -323,10 +450,11 @@ def parse_decisions_api_response(
     allow_web_search: bool = True,
     has_media: bool = False,
     threshold: float = 0.5,
+    allow_image_generation: bool = True,
 ) -> RoutingDecision:
     """
     Parses a Gemini Decisions API JSON response into a RoutingDecision,
-    enforcing web-search and media invariants.
+    enforcing web-search, media, and image-generation invariants.
     """
     answers = response_data.get("answers")
     if not isinstance(answers, dict):
@@ -349,6 +477,21 @@ def parse_decisions_api_response(
         else:
             needs_image_processing = True
 
+    needs_image_generation = False
+    wants_transparent_background = False
+    if allow_image_generation and "image_generation" in answers:
+        needs_image_generation = _extract_noul_bool(
+            answers["image_generation"],
+            threshold=threshold,
+            default=False,
+        )
+        if needs_image_generation and "transparent_background" in answers:
+            wants_transparent_background = _extract_noul_bool(
+                answers["transparent_background"],
+                threshold=threshold,
+                default=False,
+            )
+
     try:
         raw_str = json.dumps(response_data)
     except Exception:
@@ -358,6 +501,8 @@ def parse_decisions_api_response(
         needs_web_search=needs_web_search,
         search_query=None,
         needs_image_processing=needs_image_processing,
+        needs_image_generation=needs_image_generation,
+        wants_transparent_background=wants_transparent_background,
         raw_response=raw_str,
     )
 
@@ -401,6 +546,7 @@ async def decide_message_routing(
     history: Optional[List[Dict[str, str]]] = None,
     media_context: Optional[Dict[str, Any]] = None,
     allow_web_search: bool = True,
+    allow_image_generation: bool = False,
     decision_model: Optional[str] = None,
     fallback_model: Optional[str] = None,
     active_provider: Optional[str] = None,
@@ -414,16 +560,18 @@ async def decide_message_routing(
 ) -> Optional[RoutingDecision]:
     """
     Runs the decision model (defaulting to gemini-decision-1) to determine whether
-    web search and/or image processing are needed for a message.
+    web search, image processing, and/or image generation/editing are needed for a message.
     """
     has_media = bool(media_context and media_context.get("has_any_media_candidates"))
 
-    # Short-circuit when neither web search nor media candidates exist
-    if not allow_web_search and not has_media:
+    # Short-circuit when web search, media candidates, and image generation are all inactive
+    if not allow_web_search and not has_media and not allow_image_generation:
         return RoutingDecision(
             needs_web_search=False,
             search_query=None,
-            needs_image_processing=False
+            needs_image_processing=False,
+            needs_image_generation=False,
+            wants_transparent_background=False,
         )
 
     target_decision_model = decision_model or get_default_decision_model()
@@ -441,7 +589,11 @@ async def decide_message_routing(
 
     media_summary = format_media_context_summary(media_context)
     decision_input = f"{recent_history_context}{media_summary}\n\nUser prompt: {prompt}"
-    decision_system = _build_decision_system_prompt(allow_web_search=allow_web_search, has_media=has_media)
+    decision_system = _build_decision_system_prompt(
+        allow_web_search=allow_web_search,
+        has_media=has_media,
+        allow_image_generation=allow_image_generation,
+    )
 
     tried_gemini_models = set()
     has_gemini_key = bool(os.getenv("GEMINI_API_KEY"))
@@ -455,6 +607,12 @@ async def decide_message_routing(
     )
     failure_reason: Optional[str] = None if can_try_gemini else "GEMINI_API_KEY missing"
 
+    def _apply_transparency_fallback(decision: RoutingDecision) -> RoutingDecision:
+        if decision.needs_image_generation and not decision.wants_transparent_background:
+            if prompt_requests_transparency(prompt):
+                decision.wants_transparent_background = True
+        return decision
+
     # 1. Try Gemini decision model (even when main provider is LMSTUDIO)
     if can_try_gemini:
         decision_meta: Dict[str, Any] = {}
@@ -464,7 +622,11 @@ async def decide_message_routing(
 
         if use_decisions_api:
             decisions_fn = query_gemini_decision_fn or get_gemini_decisions_response
-            questions = _build_decisions_api_questions(allow_web_search=allow_web_search, has_media=has_media)
+            questions = _build_decisions_api_questions(
+                allow_web_search=allow_web_search,
+                has_media=has_media,
+                allow_image_generation=allow_image_generation,
+            )
             try:
                 api_resp = await decisions_fn(
                     input_text=decision_input,
@@ -482,11 +644,12 @@ async def decide_message_routing(
                     api_resp,
                     allow_web_search=allow_web_search,
                     has_media=has_media,
+                    allow_image_generation=allow_image_generation,
                 )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = target_decision_model
                 decision.decision_fallback_used = False
-                return decision
+                return _apply_transparency_fallback(decision)
             elif isinstance(api_resp, str):
                 raw_resp = api_resp
         else:
@@ -511,13 +674,18 @@ async def decide_message_routing(
                 raw_resp = None
 
             if raw_resp and not raw_resp.startswith("⚠️"):
-                decision = parse_routing_decision(raw_resp, allow_web_search=allow_web_search, has_media=has_media)
+                decision = parse_routing_decision(
+                    raw_resp,
+                    allow_web_search=allow_web_search,
+                    has_media=has_media,
+                    allow_image_generation=allow_image_generation,
+                )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = decision_meta.get("model") or target_decision_model
                 decision.decision_fallback_used = bool(decision_meta.get("fallback_used", False))
                 if decision.decision_fallback_used:
                     decision.decision_fallback_reason = decision_meta.get("fallback_reason") or "transient error"
-                return decision
+                return _apply_transparency_fallback(decision)
 
         failure_reason = _extract_decision_error_reason(raw_resp, decision_meta, last_exc)
         print(f"Decision model '{target_decision_model}' failed ({failure_reason}).")
@@ -552,12 +720,17 @@ async def decide_message_routing(
                 fb_resp = None
 
             if fb_resp and not fb_resp.startswith("⚠️"):
-                decision = parse_routing_decision(fb_resp, allow_web_search=allow_web_search, has_media=has_media)
+                decision = parse_routing_decision(
+                    fb_resp,
+                    allow_web_search=allow_web_search,
+                    has_media=has_media,
+                    allow_image_generation=allow_image_generation,
+                )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = target_fallback_model
                 decision.decision_fallback_used = True
                 decision.decision_fallback_reason = failure_reason
-                return decision
+                return _apply_transparency_fallback(decision)
 
     # 2. Fall back to active provider if Gemini was unavailable or failed
     provider_upper = (active_provider or "").upper()
@@ -577,12 +750,17 @@ async def decide_message_routing(
             lms_resp = None
 
         if lms_resp and not lms_resp.startswith("⚠️"):
-            decision = parse_routing_decision(lms_resp, allow_web_search=allow_web_search, has_media=has_media)
+            decision = parse_routing_decision(
+                lms_resp,
+                allow_web_search=allow_web_search,
+                has_media=has_media,
+                allow_image_generation=allow_image_generation,
+            )
             decision.decision_provider = "LMSTUDIO"
             decision.decision_model_used = active_model or "local-model"
             decision.decision_fallback_used = True
             decision.decision_fallback_reason = failure_reason
-            return decision
+            return _apply_transparency_fallback(decision)
 
     elif provider_upper == "GEMINI" and active_model and (query_gemini_fn is not None or has_gemini_key):
         if active_model.strip().lower() not in tried_gemini_models:
@@ -607,12 +785,17 @@ async def decide_message_routing(
                 act_resp = None
 
             if act_resp and not act_resp.startswith("⚠️"):
-                decision = parse_routing_decision(act_resp, allow_web_search=allow_web_search, has_media=has_media)
+                decision = parse_routing_decision(
+                    act_resp,
+                    allow_web_search=allow_web_search,
+                    has_media=has_media,
+                    allow_image_generation=allow_image_generation,
+                )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = active_model
                 decision.decision_fallback_used = True
                 decision.decision_fallback_reason = failure_reason
-                return decision
+                return _apply_transparency_fallback(decision)
 
     print("Warning: All decision routing attempts failed; returning None for safe default behavior.")
     return None

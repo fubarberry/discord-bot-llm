@@ -6,6 +6,7 @@ This Discord bot allows you to chat with an AI, powered by either a local model 
 - **Gemini Fallback & Overload Protection**: Automatically performs fast bounded retries on transient `503`/`502` server errors, and switches to a fallback model (defaults to `gemini-2.5-flash-lite`) if retries fail, rate limits (`429`) hit, or the primary Time-To-First-Token (TTFT) timeout expires — surfacing the exact fallback reason in the response footer (`-# Fallback model used: <model> (<reason>)`) and `/info`.
 - **Streaming TTFT Timeout**: Streams Gemini responses with a Time-To-First-Token (TTFT) timeout so longer grounded or vision replies are not aborted mid-generation once tokens start arriving.
 - **Image & Vision Processing**: Attach images or reply to messages with images and mention the bot (e.g. `@YourBotName is this real?`). Supported natively with Google Gemini API and via local vision models in LM Studio.
+- **Image Generation & Editing (`gemini-nano-banana-3`)**: Generate new images, edit an image, or combine up to 2 attached/replied-to images via natural `@BotName` prompts (routed automatically by the decision model) or `/imagine`. Includes native RGBA transparent/partially-transparent PNG support, a hard `1K` max resolution cap, default `minimal` thinking level, role/Admin access control (`/imagerole`), per-user bot-tracked daily quotas (`/imagelimit`, not consumed on failure), a 2-image input cap (no message history), and per-user concurrency protection (one generation at a time).
 - **Decision Routing Model (`gemini-decision-1`)**: Uses a dedicated Gemini decision model (`gemini-decision-1` by default) to inspect incoming text and lightweight attachment/embed/URL metadata before processing, gating whether web search and/or image extraction/processing are needed (with automatic fallback to `gemini_fallback_model` or the active provider).
 - **Configurable Web Grounding Modes**: Choose between **Google Built-in Grounding** (native Gemini Google Search tool, gated by the decision model and automatically falling back to Bot Web Search when on LM Studio), **Bot Web Search** (autonomous DuckDuckGo search + Jina Reader page fetching and summarization), or **Off** (no web access).
 - **Slash Commands**: Modern and user-friendly `/` commands with autocomplete.
@@ -148,6 +149,11 @@ Interact with the bot in your Discord server using these slash commands:
 -   `/model <name>`: Changes the active model name (Admin only, with preset autocomplete for Gemini models).
 -   `/decisionmodel <name>`: Changes the Gemini decision routing model used to decide whether web search or image processing is needed (Admin only, defaults to `gemini-decision-1`).
 -   `/fallbackmodel <name>`: Changes the Gemini fallback model (Admin only, defaults to `gemini-2.5-flash-lite`).
+-   `/imagemodel <name>`: Changes the Gemini image generation/editing model (Admin only, defaults to `gemini-nano-banana-3`).
+-   `/imagerole [role] [clear]`: Sets or clears the Discord role required for image generation/editing (Admin only; server Admins are always allowed).
+-   `/imagelimit <0 - 100>`: Sets the bot-tracked daily image generation limit per user (Admin only; failed generations do not use quota).
+-   `/imagethinking <minimal|medium|high>`: Sets the thinking level for image generation (Admin only, defaults to `minimal`).
+-   `/imagine <prompt> [transparent] [image] [image2]`: Generates, edits, or combines images (1K max, optional transparent PNG toggle, up to 2 input images).
 -   `/timeout <seconds> [fallback_seconds]`: Sets the Gemini primary Time-To-First-Token (TTFT) timeout and optional secondary fallback timeout (Admin only).
 -   `/fallbacktimeout <seconds>`: Sets the Gemini fallback model timeout in seconds (Admin only, defaults to `30.0`).
 -   `/random <True|False>`: Toggles using a random prompt for each reply.

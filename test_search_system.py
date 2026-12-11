@@ -104,6 +104,19 @@ class TestSearchUtilities(unittest.IsolatedAsyncioTestCase):
         inp6 = "Tell me a joke: Why did the chicken cross the road?"
         self.assertEqual(format_response_sources(inp6, sources_dict, read_sources, False), inp6)
 
+        # 8. Mid-response sources are moved cleanly to the very end
+        inp7 = (
+            "First part of summary.\n\n"
+            "-# Source: [Wikipedia - Sideloading](<https://en.wikipedia.org/wiki/Sideloading>)\n\n"
+            "Final part of summary."
+        )
+        exp7 = (
+            "First part of summary.\n\n"
+            "Final part of summary.\n\n"
+            "-# Source: [Wikipedia - Sideloading](<https://en.wikipedia.org/wiki/Sideloading>)"
+        )
+        self.assertEqual(format_response_sources(inp7, sources_dict, read_sources, True), exp7)
+
     def test_prompt_name_resolution(self):
         bot = LLMBot()
         self.assertEqual(bot.get_prompt_name(bot.prompts["default"]), "default")
@@ -224,6 +237,32 @@ class TestBotSetupAndSettings(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(commands["source"].default_permissions.administrator)
         self.assertTrue(commands["model"].default_permissions.administrator)
         self.assertTrue(commands["temp"].default_permissions.administrator)
+
+    async def test_popular_gemini_models_list_and_autocomplete(self):
+        from bot import model_command_autocomplete, fallback_model_command_autocomplete
+        from unittest.mock import MagicMock
+
+        # Includes Gemini 4 and Gemini 3 families
+        self.assertIn("gemini-4-hydrogen", POPULAR_GEMINI_MODELS)
+        self.assertIn("gemini-4-neon", POPULAR_GEMINI_MODELS)
+        self.assertIn("gemini-4-carbon", POPULAR_GEMINI_MODELS)
+        self.assertIn("gemini-3.8-flash", POPULAR_GEMINI_MODELS)
+        self.assertIn("gemini-3.6-flash", POPULAR_GEMINI_MODELS)
+        self.assertIn("gemini-3.5-flash-lite", POPULAR_GEMINI_MODELS)
+        self.assertIn("gemini-3.1-pro-preview", POPULAR_GEMINI_MODELS)
+
+        # Only pre-Gemini-3 model allowed as a default option is gemini-2.5-flash-lite
+        pre_gemini_3 = [
+            m for m in POPULAR_GEMINI_MODELS
+            if not (m.startswith("gemini-4") or m.startswith("gemini-3"))
+        ]
+        self.assertEqual(pre_gemini_3, ["gemini-2.5-flash-lite"])
+
+        interaction = MagicMock()
+        model_choices = [c.value for c in await model_command_autocomplete(interaction, "")]
+        fallback_choices = [c.value for c in await fallback_model_command_autocomplete(interaction, "")]
+        self.assertEqual(model_choices, POPULAR_GEMINI_MODELS)
+        self.assertEqual(fallback_choices, POPULAR_GEMINI_MODELS)
 
     async def test_info_command_output(self):
         from bot import info_command

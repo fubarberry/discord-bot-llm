@@ -11,7 +11,24 @@ from llm_client import (
     normalize_grounding_mode,
     format_grounding_mode,
 )
-from decision_agent import decide_message_routing, RoutingDecision, DEFAULT_DECISION_MODEL
+from decision_agent import (
+    decide_message_routing,
+    RoutingDecision,
+    DEFAULT_DECISION_MODEL,
+    prompt_requests_transparency,
+)
+from llm_client_gemini import (
+    generate_gemini_image,
+    DEFAULT_GEMINI_IMAGE_MODEL,
+    MAX_IMAGE_GENERATION_SIZE,
+    MAX_IMAGE_GENERATION_INPUT_IMAGES,
+    DEFAULT_IMAGE_THINKING_LEVEL,
+    VALID_IMAGE_THINKING_LEVELS,
+    normalize_image_thinking_level,
+)
+from search_agent import consolidate_source_citations
+from datetime import datetime
+import io
 import json
 import inspect
 from typing import List, Dict, Optional, Any, Tuple, Set
@@ -63,6 +80,17 @@ if not hasattr(discord.Message, "message_snapshots"):
         self.message_snapshots = snapshots
 
     discord.Message._update = _compat_message_update
+
+
+def _is_image_attachment(attachment: Any) -> bool:
+    """Returns True if the attachment (discord.Attachment or dict) is a supported image."""
+    if isinstance(attachment, dict):
+        content_type = attachment.get("content_type") or ""
+        filename = attachment.get("filename") or ""
+    else:
+        content_type = getattr(attachment, "content_type", "") or ""
+        filename = getattr(attachment, "filename", "") or ""
+    return content_type.startswith("image/") or filename.lower().endswith(SUPPORTED_IMAGE_EXTENSIONS)
 
 
 async def _fetch_image_from_attachment(attachment: Any) -> Optional[Dict[str, Any]]:
@@ -377,7 +405,10 @@ def chunk_discord_message(content: str, max_len: int = 2000) -> List[str]:
     Splits a response into <= max_len Discord message chunks without breaking
     source citations, markdown hyperlinks, URLs, or lines across messages.
     """
-    if not content or len(content) <= max_len:
+    if not content:
+        return [content]
+    content = consolidate_source_citations(content)
+    if len(content) <= max_len:
         return [content]
 
     link_or_url_re = re.compile(r'\[[^\]]+\]\(<?https?://[^)\s>]+>?\)|<?https?://[^\s>]+>?')
@@ -596,6 +627,27 @@ class LLMBot(commands.Bot):
             self.settings.get("decision_model", os.getenv("GEMINI_DECISION_MODEL", DEFAULT_DECISION_MODEL))
         )
         self.gemini_fallback_model = self.settings.get("gemini_fallback_model", self.settings.get("fallback_model", os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite")))
+        self.gemini_image_model = self.settings.get(
+            "gemini_image_model",
+            os.getenv("GEMINI_IMAGE_MODEL", DEFAULT_GEMINI_IMAGE_MODEL)
+        )
+        raw_role_id = self.settings.get("image_gen_role_id")
+        try:
+            self.image_gen_role_id: Optional[int] = int(raw_role_id) if raw_role_id is not None and str(raw_role_id).strip() != "" else None
+        except (TypeError, ValueError):
+            self.image_gen_role_id = None
+        raw_role_name = self.settings.get("image_gen_role_name")
+        self.image_gen_role_name: Optional[str] = str(raw_role_name).strip() if raw_role_name and str(raw_role_name).strip() else None
+        try:
+            self.image_gen_daily_limit = max(0, int(self.settings.get("image_gen_daily_limit", os.getenv("IMAGE_GEN_DAILY_LIMIT", 5))))
+        except (TypeError, ValueError):
+            self.image_gen_daily_limit = 5
+        self.image_gen_thinking_level = normalize_image_thinking_level(
+            self.settings.get("image_gen_thinking_level", os.getenv("IMAGE_GEN_THINKING_LEVEL", DEFAULT_IMAGE_THINKING_LEVEL))
+        )
+        self.image_usage_file = "image_usage.json"
+        self._active_image_gen_users: Set[int] = set()
+        self._image_usage: Dict[str, Dict[str, int]] = self.load_image_usage()
         self.gemini_timeout = float(self.settings.get("gemini_timeout", self.settings.get("timeout", os.getenv("GEMINI_TIMEOUT", 5.0))))
         self.gemini_fallback_timeout = float(self.settings.get("gemini_fallback_timeout", self.settings.get("fallback_timeout", os.getenv("GEMINI_FALLBACK_TIMEOUT", 30.0))))
         self.run_in_background = self.settings.get("run_in_background", os.getenv("RUN_IN_BACKGROUND", "false").lower() == "true")
@@ -801,9 +853,11 @@ class LLMBot(commands.Bot):
         content: str,
         username: Optional[str] = None,
         avatar_url: Optional[str] = None,
-        prompt_name: Optional[str] = None
+        prompt_name: Optional[str] = None,
+        file_bytes: Optional[bytes] = None,
+        filename: Optional[str] = None,
     ) -> bool:
-        """Sends a response via webhook with optional custom avatar and username. Returns True if successful."""
+        """Sends a response via webhook with optional custom avatar, username, and file attachment. Returns True if successful."""
         try:
             local_avatar_bytes = None
             local_file_path = None
@@ -855,7 +909,7 @@ class LLMBot(commands.Bot):
                     clean_avatar_url = self.user.display_avatar.url
 
             # Chunk content into <= 2000 chars without breaking links or source lines
-            parts = chunk_discord_message(content, max_len=2000)
+            parts = chunk_discord_message(content, max_len=2000) if content else [""]
 
             # Validate / sanitize username
             clean_username = username
@@ -864,8 +918,11 @@ class LLMBot(commands.Bot):
                 if not clean_username or "clyde" in clean_username.lower():
                     clean_username = None
 
+            sent_count = 0
+
             async def _send_parts(target_wh, av):
-                kwargs = {}
+                nonlocal sent_count
+                kwargs: Dict[str, Any] = {"wait": True}
                 if clean_username:
                     kwargs["username"] = clean_username
                 if av:
@@ -873,8 +930,16 @@ class LLMBot(commands.Bot):
                 if thread:
                     kwargs["thread"] = thread
 
-                for part in parts:
-                    await target_wh.send(content=part, **kwargs)
+                for offset, part in enumerate(parts[sent_count:]):
+                    part_idx = sent_count + offset
+                    send_kwargs = dict(kwargs)
+                    if file_bytes is not None and part_idx == 0:
+                        send_kwargs["file"] = discord.File(
+                            io.BytesIO(file_bytes),
+                            filename=filename or "generated_image.png",
+                        )
+                    await target_wh.send(content=part, **send_kwargs)
+                    sent_count += 1
 
             try:
                 await _send_parts(webhook, clean_avatar_url)
@@ -1000,6 +1065,11 @@ class LLMBot(commands.Bot):
             "gemini_model": self.gemini_model,
             "gemini_decision_model": self.gemini_decision_model,
             "gemini_fallback_model": self.gemini_fallback_model,
+            "gemini_image_model": self.gemini_image_model,
+            "image_gen_role_id": self.image_gen_role_id,
+            "image_gen_role_name": self.image_gen_role_name,
+            "image_gen_daily_limit": self.image_gen_daily_limit,
+            "image_gen_thinking_level": self.image_gen_thinking_level,
             "gemini_timeout": self.gemini_timeout,
             "gemini_fallback_timeout": self.gemini_fallback_timeout,
             "enable_members_intent": self.enable_members_intent,
@@ -1013,6 +1083,327 @@ class LLMBot(commands.Bot):
             print("Settings saved to settings.json")
         except Exception as e:
             print(f"Error saving settings: {e}")
+
+    def _get_today_date_str(self) -> str:
+        """Returns today's local date string (YYYY-MM-DD) for daily image quota tracking."""
+        return datetime.now().strftime("%Y-%m-%d")
+
+    def load_image_usage(self) -> Dict[str, Dict[str, int]]:
+        """Loads persisted daily per-user image generation usage counts from disk."""
+        try:
+            with open(self.image_usage_file, "r") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    cleaned: Dict[str, Dict[str, int]] = {}
+                    for day_key, users in data.items():
+                        if isinstance(day_key, str) and isinstance(users, dict):
+                            cleaned[day_key] = {}
+                            for uid, count in users.items():
+                                try:
+                                    cleaned[day_key][str(uid)] = max(0, int(count))
+                                except (TypeError, ValueError):
+                                    pass
+                    return cleaned
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            print(f"Error loading image usage file '{self.image_usage_file}': {e}")
+        return {}
+
+    def save_image_usage(self) -> None:
+        """Prunes stale days and saves current daily per-user image usage counts to disk."""
+        today = self._get_today_date_str()
+        pruned = {today: self._image_usage.get(today, {})}
+        self._image_usage = pruned
+        try:
+            with open(self.image_usage_file, "w") as f:
+                json.dump(pruned, f, indent=4)
+        except Exception as e:
+            print(f"Error saving image usage file '{self.image_usage_file}': {e}")
+
+    def get_user_daily_image_usage(self, user_id: int) -> int:
+        """Returns how many images the user has successfully generated today."""
+        today = self._get_today_date_str()
+        day_map = self._image_usage.get(today, {})
+        return int(day_map.get(str(user_id), 0))
+
+    def record_user_image_generation(self, user_id: int) -> int:
+        """Increments and persists the user's daily image generation count. Call ONLY after success."""
+        today = self._get_today_date_str()
+        day_map = self._image_usage.setdefault(today, {})
+        uid = str(user_id)
+        day_map[uid] = int(day_map.get(uid, 0)) + 1
+        self.save_image_usage()
+        return day_map[uid]
+
+    def can_user_generate_images(self, user: Any, guild: Any) -> Tuple[bool, Optional[str]]:
+        """
+        Checks whether a user is authorized to generate or edit images.
+        Requires either server Administrator privileges or the configured image generation role.
+        """
+        if guild is None:
+            return (
+                False,
+                "🚫 Image generation and editing are only available in servers for users with the required role or Administrator permissions.",
+            )
+
+        perms = getattr(user, "guild_permissions", None)
+        if perms and getattr(perms, "administrator", False):
+            return True, None
+
+        if self.image_gen_role_id is not None:
+            user_roles = getattr(user, "roles", None) or []
+            if any(getattr(r, "id", None) == self.image_gen_role_id for r in user_roles):
+                return True, None
+
+            role_obj = guild.get_role(self.image_gen_role_id) if hasattr(guild, "get_role") else None
+            role_label = (
+                f"@{role_obj.name}"
+                if role_obj is not None and getattr(role_obj, "name", None)
+                else (f"@{self.image_gen_role_name}" if self.image_gen_role_name else f"Role ID {self.image_gen_role_id}")
+            )
+            return (
+                False,
+                f"🚫 You don't have permission to generate or edit images. You need the **{role_label}** role or server Administrator permissions.",
+            )
+
+        return (
+            False,
+            "🚫 Image generation and editing are currently restricted to server Administrators (an admin can configure an allowed role with `/imagerole`).",
+        )
+
+    def _get_image_role_display(self, guild: Any = None) -> str:
+        """Returns a human-readable summary of the required image generation role."""
+        if self.image_gen_role_id is None:
+            return "Admins only *(not configured)*"
+        if guild is not None and hasattr(guild, "get_role"):
+            role_obj = guild.get_role(self.image_gen_role_id)
+            if role_obj is not None and getattr(role_obj, "name", None):
+                return f"@{role_obj.name} (or Admin)"
+        if self.image_gen_role_name:
+            return f"@{self.image_gen_role_name} (or Admin)"
+        return f"Role `{self.image_gen_role_id}` (or Admin)"
+
+    async def _extract_input_images_for_generation(
+        self,
+        message: discord.Message,
+        referenced_message: Optional[discord.Message],
+        curr_media_info: Dict[str, Any],
+        ref_media_info: Dict[str, Any],
+    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        """
+        Extracts up to MAX_IMAGE_GENERATION_INPUT_IMAGES (2) input images from the current
+        and/or referenced message for image editing or combining.
+        Rejects requests that provide more than 2 images.
+        Returns (image_dicts_list, error_message_or_None).
+        """
+        extracted: List[Dict[str, Any]] = []
+
+        if curr_media_info.get("has_media"):
+            curr_attachments = getattr(message, "attachments", None)
+            curr_embeds = getattr(message, "embeds", None)
+            has_atts = isinstance(curr_attachments, (list, tuple)) and bool(curr_attachments)
+            has_embs = isinstance(curr_embeds, (list, tuple)) and bool(curr_embeds)
+            if not has_atts and not has_embs and curr_media_info.get("urls"):
+                await asyncio.sleep(0.8)
+                try:
+                    message = await message.channel.fetch_message(message.id)
+                except Exception as e:
+                    print(f"Could not re-fetch message for embeds: {e}")
+
+            curr_imgs = await _extract_images_from_message(message)
+            extracted.extend(curr_imgs)
+
+        if referenced_message is not None and ref_media_info.get("has_media"):
+            ref_imgs = await _extract_images_from_message(referenced_message)
+            extracted.extend(ref_imgs)
+
+        if len(extracted) > MAX_IMAGE_GENERATION_INPUT_IMAGES:
+            return (
+                [],
+                f"⚠️ Image editing supports at most **{MAX_IMAGE_GENERATION_INPUT_IMAGES}** input images at a time "
+                f"(found **{len(extracted)}**). Please submit at most {MAX_IMAGE_GENERATION_INPUT_IMAGES} images.",
+            )
+
+        return extracted, None
+
+    async def _run_image_generation_request(
+        self,
+        user: Any,
+        guild: Any,
+        prompt: str,
+        input_image: Optional[Dict[str, Any]] = None,
+        input_images: Optional[List[Dict[str, Any]]] = None,
+        transparent_background: bool = False,
+        status_callback: Optional[Any] = None,
+        deliver_callback: Optional[Any] = None,
+        routing_decision: Optional[RoutingDecision] = None,
+        input_image_resolver: Optional[Any] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """
+        Shared image generation/editing pipeline enforcing:
+        - Required role or server admin privileges
+        - Per-user concurrency guard (no queuing multiple generations at once)
+        - Bot-tracked daily per-user quota (never consumed on failure)
+        - Up to 2 input images maximum (never conversation history)
+        - Hard 1K max resolution cap and configurable thinking level (default: minimal)
+        - Optional transparent PNG background support (Nano Banana 3)
+
+        Returns (succeeded, error_message_if_failed).
+        """
+        allowed, deny_reason = self.can_user_generate_images(user, guild)
+        if not allowed:
+            return False, deny_reason
+
+        if self.image_gen_daily_limit <= 0:
+            return False, "🚫 Image generation is currently disabled (daily limit is set to 0)."
+
+        user_id = getattr(user, "id", None)
+        if user_id is None:
+            return False, "⚠️ Could not identify user for image generation quota tracking."
+
+        if user_id in self._active_image_gen_users:
+            return (
+                False,
+                "⏳ You already have an image generation or edit in progress. Please wait for it to finish before starting another one.",
+            )
+
+        used_today = self.get_user_daily_image_usage(user_id)
+        if used_today >= self.image_gen_daily_limit:
+            return (
+                False,
+                f"🚫 You have reached your daily image generation limit (**{used_today}/{self.image_gen_daily_limit}**). Your quota resets tomorrow.",
+            )
+
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            return False, "⚠️ Please provide a prompt describing the image you want to generate or edit."
+
+        if self.contains_banned_word(clean_prompt):
+            return False, "I'm sorry, but your message contains inappropriate language and cannot be processed."
+
+        self._active_image_gen_users.add(user_id)
+        try:
+            resolved_input_images: List[Dict[str, Any]] = []
+            if input_images:
+                resolved_input_images.extend(input_images)
+            if input_image is not None:
+                resolved_input_images.append(input_image)
+
+            if input_image_resolver is not None:
+                resolved, resolve_err = await input_image_resolver()
+                if resolve_err:
+                    return False, resolve_err
+                if isinstance(resolved, (list, tuple)):
+                    resolved_input_images = list(resolved)
+                elif resolved is not None:
+                    resolved_input_images = [resolved]
+
+            if len(resolved_input_images) > MAX_IMAGE_GENERATION_INPUT_IMAGES:
+                return (
+                    False,
+                    f"⚠️ Image editing supports at most **{MAX_IMAGE_GENERATION_INPUT_IMAGES}** input images at a time "
+                    f"(found **{len(resolved_input_images)}**). Please submit at most {MAX_IMAGE_GENERATION_INPUT_IMAGES} images.",
+                )
+
+            # Strip extracted image URLs from prompt if present
+            extracted_urls = {
+                re.sub(r'[.,;:!?)]+$', '', str(img["source_url"]))
+                for img in resolved_input_images
+                if isinstance(img, dict) and img.get("source_url")
+            }
+            if extracted_urls:
+                remaining_words = [
+                    w for w in clean_prompt.split()
+                    if re.sub(r'[.,;:!?)]+$', '', w) not in extracted_urls
+                ]
+                if remaining_words:
+                    clean_prompt = " ".join(remaining_words).strip()
+
+            wants_transparent = bool(transparent_background or prompt_requests_transparency(clean_prompt))
+            has_input_images = len(resolved_input_images) > 0
+            action_verb = "Editing" if has_input_images else "Generating"
+            trans_note = " (transparent PNG)" if wants_transparent else ""
+            if status_callback is not None:
+                try:
+                    await status_callback(f"🎨 **{action_verb} image...**{trans_note} Please wait.")
+                except Exception as e:
+                    print(f"Error updating image generation status: {e}")
+
+            result = await generate_gemini_image(
+                prompt=clean_prompt,
+                input_images=resolved_input_images if has_input_images else None,
+                model_name=self.gemini_image_model,
+                thinking_level=self.image_gen_thinking_level,
+                image_size=MAX_IMAGE_GENERATION_SIZE,
+                transparent_background=wants_transparent,
+            )
+
+            if not result.success or not result.image_bytes:
+                return False, result.error or "⚠️ **Image Generation Failed**: No image was returned."
+
+            ext = ".png"
+            mime_lower = (result.mime_type or "image/png").lower()
+            if "jpeg" in mime_lower or "jpg" in mime_lower:
+                ext = ".jpg"
+            elif "webp" in mime_lower:
+                ext = ".webp"
+            out_filename = f"{'edited' if has_input_images else 'generated'}_image{ext}"
+
+            caption_parts: List[str] = []
+            if result.text and not self.contains_banned_word(result.text):
+                caption_parts.append(result.text.strip())
+
+            next_used = used_today + 1
+            meta_bits = [result.image_size, f"{result.thinking_level} thinking"]
+            if wants_transparent:
+                meta_bits.append("transparent PNG")
+            footer_line = (
+                f"-# Image: `{result.model_used}` ({', '.join(meta_bits)}) "
+                f"• Daily quota: {next_used}/{self.image_gen_daily_limit}"
+            )
+            caption_parts.append(footer_line)
+            caption_text = "\n\n".join(caption_parts)
+
+            if deliver_callback is not None:
+                delivered = await deliver_callback(caption_text, result.image_bytes, out_filename)
+                if not delivered:
+                    return False, "⚠️ Failed to upload the generated image to Discord. Your daily quota was not used."
+
+            # Record quota usage ONLY after generation and delivery succeed
+            self.record_user_image_generation(user_id)
+
+            self.last_response_info = {
+                "provider": "GEMINI",
+                "model": result.model_used or self.gemini_image_model,
+                "temperature": self.temperature,
+                "grounding_mode": self.grounding_mode,
+                "grounding_resolved_mode": self.grounding_mode,
+                "grounding_enabled": self.grounding_enabled,
+                "grounding_used": False,
+                "system_prompt": self.system_prompt,
+                "prompt_name": self.prompt_name,
+                "random_mode": self.random_mode,
+                "image_processing_used": has_input_images,
+                "image_generation_used": True,
+                "image_generation_mode": "edit" if has_input_images else "generate",
+                "image_generation_input_count": len(resolved_input_images),
+                "image_generation_size": result.image_size,
+                "image_generation_thinking_level": result.thinking_level,
+                "image_generation_transparent": wants_transparent,
+                "fallback_used": False,
+                "decision_model": routing_decision.decision_model_used if routing_decision else self.gemini_decision_model,
+                "decision_provider": routing_decision.decision_provider if routing_decision else None,
+                "decision_fallback_used": routing_decision.decision_fallback_used if routing_decision else False,
+                "decision_fallback_reason": routing_decision.decision_fallback_reason if routing_decision else None,
+                "decision_web_search": routing_decision.needs_web_search if routing_decision else False,
+                "decision_image_processing": routing_decision.needs_image_processing if routing_decision else has_input_images,
+                "decision_image_generation": True,
+            }
+
+            return True, None
+        finally:
+            self._active_image_gen_users.discard(user_id)
 
     def contains_banned_word(self, text: str) -> bool:
         """Checks if the given text contains any banned words (case-insensitive)."""
@@ -1165,6 +1556,7 @@ class LLMBot(commands.Bot):
                     history=history,
                     media_context=media_context,
                     allow_web_search=self.grounding_enabled,
+                    allow_image_generation=True,
                     decision_model=self.gemini_decision_model,
                     fallback_model=self.gemini_fallback_model,
                     active_provider=self.llm_provider,
@@ -1173,6 +1565,88 @@ class LLMBot(commands.Bot):
                     fallback_timeout=self.gemini_fallback_timeout,
                     thinking_enabled=self.thinking_enabled,
                 )
+
+                # Route image generation / editing requests directly through the dedicated image pipeline
+                if routing_decision is not None and getattr(routing_decision, "needs_image_generation", False):
+                    img_gen_prompt = raw_prompt
+                    if referenced_message is not None and clean_ref_content:
+                        ref_urls_only = re.findall(r'https?://[^\s<>"\'`]+', clean_ref_content)
+                        is_ref_just_urls = bool(ref_urls_only) and all(
+                            re.sub(r'[.,;:!?)]+$', '', w) in ref_urls_only
+                            for w in clean_ref_content.split()
+                        )
+                        if not is_ref_just_urls:
+                            img_gen_prompt = f"{clean_ref_content}\n\n{img_gen_prompt}".strip() if img_gen_prompt else clean_ref_content
+                    if forwarded_caption:
+                        img_gen_prompt = f"{forwarded_caption}\n\n{img_gen_prompt}".strip() if img_gen_prompt else forwarded_caption
+
+                    async def _update_img_status(text: str):
+                        if status_msg:
+                            await status_msg.edit(content=text)
+
+                    async def _resolve_msg_input_image():
+                        if not media_context["has_any_media_candidates"]:
+                            return [], None
+                        return await self._extract_input_images_for_generation(
+                            message=message,
+                            referenced_message=referenced_message,
+                            curr_media_info=curr_media_info,
+                            ref_media_info=ref_media_info,
+                        )
+
+                    async def _deliver_msg_image(caption_text: str, img_bytes: bytes, out_filename: str) -> bool:
+                        profile = self.get_prompt_profile(self.prompt_name)
+                        avatar_url = profile.get("avatar_url")
+                        webhook_username = profile.get("username")
+                        if not webhook_username and self.user:
+                            webhook_username = self.user.display_name or self.user.name
+                        if not avatar_url and self.user and hasattr(self.user, "display_avatar") and self.user.display_avatar:
+                            avatar_url = self.user.display_avatar.url
+
+                        sent_wh = await self.send_via_webhook(
+                            channel=message.channel,
+                            content=caption_text,
+                            username=webhook_username,
+                            avatar_url=avatar_url,
+                            prompt_name=self.prompt_name,
+                            file_bytes=img_bytes,
+                            filename=out_filename,
+                        )
+                        if sent_wh:
+                            if status_msg:
+                                try:
+                                    await status_msg.delete()
+                                except Exception:
+                                    pass
+                            return True
+                        try:
+                            await message.channel.send(
+                                content=caption_text,
+                                file=discord.File(io.BytesIO(img_bytes), filename=out_filename),
+                            )
+                            if status_msg:
+                                try:
+                                    await status_msg.delete()
+                                except Exception:
+                                    pass
+                            return True
+                        except Exception as send_err:
+                            print(f"Error sending generated image to channel: {send_err}")
+                            return False
+
+                    ok, err_msg = await self._run_image_generation_request(
+                        user=message.author,
+                        guild=getattr(message, "guild", None),
+                        prompt=img_gen_prompt,
+                        transparent_background=bool(getattr(routing_decision, "wants_transparent_background", False)),
+                        status_callback=_update_img_status,
+                        deliver_callback=_deliver_msg_image,
+                        routing_decision=routing_decision,
+                        input_image_resolver=_resolve_msg_input_image,
+                    )
+                    if not ok and err_msg:
+                        await status_msg.edit(content=err_msg)
+                    return
 
                 if routing_decision is not None:
                     should_process_images = bool(
@@ -1368,7 +1842,7 @@ class LLMBot(commands.Bot):
                         self.message_history[channel_id] = history[-(self.max_history * 2):]
 
                     # Append notice if system prompt was altered from default or random mode is on
-                    discord_response = llm_response
+                    discord_response = consolidate_source_citations(llm_response)
                     if (current_prompt_name and current_prompt_name.lower() != "default") or self.random_mode:
                         random_suffix = " (random)" if self.random_mode else ""
                         discord_response = f"{discord_response.rstrip()}\n-# System prompt: {current_prompt_name}{random_suffix}"
@@ -1532,6 +2006,17 @@ async def info_command(interaction: discord.Interaction):
             embed.add_field(name="🔄 Fallback Used", value=fallback_used_str, inline=True)
             embed.add_field(name="⏱️ Timeout", value=f"Primary TTFT: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
 
+        img_role_str = bot._get_image_role_display(getattr(interaction, "guild", None))
+        embed.add_field(
+            name="🎨 Image Generation",
+            value=(
+                f"Model: `{bot.gemini_image_model}` | Max: `{MAX_IMAGE_GENERATION_SIZE}` | "
+                f"Thinking: `{bot.image_gen_thinking_level}`\n"
+                f"Role: {img_role_str} | Daily Limit: `{bot.image_gen_daily_limit}/user`"
+            ),
+            inline=False,
+        )
+
         prompt_display = sys_prompt if len(sys_prompt) <= 1000 else sys_prompt[:997] + "..."
         embed.add_field(name=f"📝 System Prompt ({prompt_name})", value=f"```{prompt_display}```", inline=False)
     else:
@@ -1558,6 +2043,17 @@ async def info_command(interaction: discord.Interaction):
             embed.add_field(name="🛡️ Fallback Model", value=f"`{bot.gemini_fallback_model}`", inline=True)
             embed.add_field(name="🔄 Fallback Used", value="*N/A (No responses yet)*", inline=True)
             embed.add_field(name="⏱️ Timeout", value=f"Primary TTFT: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
+
+        img_role_str = bot._get_image_role_display(getattr(interaction, "guild", None))
+        embed.add_field(
+            name="🎨 Image Generation",
+            value=(
+                f"Model: `{bot.gemini_image_model}` | Max: `{MAX_IMAGE_GENERATION_SIZE}` | "
+                f"Thinking: `{bot.image_gen_thinking_level}`\n"
+                f"Role: {img_role_str} | Daily Limit: `{bot.image_gen_daily_limit}/user`"
+            ),
+            inline=False,
+        )
 
         prompt_display = sys_prompt if len(sys_prompt) <= 1000 else sys_prompt[:997] + "..."
         embed.add_field(name=f"📝 System Prompt ({prompt_name})", value=f"```{prompt_display}```", inline=False)
@@ -1611,13 +2107,24 @@ async def grounding_command(interaction: discord.Interaction, mode: app_commands
         await interaction.response.send_message("✅ Grounding mode set to **Off (No Web Access)**.", ephemeral=True)
 
 POPULAR_GEMINI_MODELS = [
-    "gemini-2.5-flash",
+    # Gemini 4 family
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    # Gemini 3 family
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-pro-preview",
+    # Emergency backup (only pre-Gemini-3 default option)
     "gemini-2.5-flash-lite",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-flash",
-    "gemini-1.5-pro"
+]
+
+POPULAR_GEMINI_IMAGE_MODELS = [
+    "gemini-nano-banana-3",
+    "gemini-3.1-flash-image",
+    "gemini-3-pro-image",
+    "gemini-2.5-flash-image",
 ]
 
 @app_commands.command(name="provider", description="Switch the LLM provider between LM Studio and Gemini (Admin only).")
@@ -1826,6 +2333,214 @@ async def fallback_timeout_command(interaction: discord.Interaction, seconds: fl
     bot.save_settings()
     await interaction.response.send_message(f"✅ Gemini fallback timeout updated to **{bot.gemini_fallback_timeout}s**.", ephemeral=True)
 
+
+@app_commands.command(name="imagemodel", description="Change the Gemini image generation/editing model (Admin only).")
+@app_commands.describe(name="Choose a preset image model or enter a custom model name.")
+@app_commands.default_permissions(administrator=True)
+async def image_model_command(interaction: discord.Interaction, name: str):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    model_name = name.strip()
+    if not model_name:
+        await interaction.response.send_message(f"Current Gemini image generation model: `{bot.gemini_image_model}`.", ephemeral=True)
+        return
+
+    bot.gemini_image_model = model_name
+    bot.save_settings()
+    await interaction.response.send_message(f"✅ Image generation model updated to **{model_name}**.", ephemeral=True)
+
+
+@image_model_command.autocomplete('name')
+async def image_model_command_autocomplete(interaction: discord.Interaction, current: str) -> List[app_commands.Choice[str]]:
+    choices = [
+        app_commands.Choice(name=m, value=m)
+        for m in POPULAR_GEMINI_IMAGE_MODELS
+        if current.lower() in m.lower()
+    ]
+    if current and not any(c.value == current for c in choices):
+        choices.insert(0, app_commands.Choice(name=f"Custom: {current}", value=current))
+    return choices[:25]
+
+
+@app_commands.command(name="imagerole", description="Set or clear the role required for image generation/editing (Admin only).")
+@app_commands.describe(
+    role="Discord role allowed to generate/edit images (Server Admins are always allowed).",
+    clear="Set to True to clear the role (restricting image generation to Admins only).",
+)
+@app_commands.default_permissions(administrator=True)
+async def image_role_command(
+    interaction: discord.Interaction,
+    role: Optional[discord.Role] = None,
+    clear: bool = False,
+):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    if clear:
+        bot.image_gen_role_id = None
+        bot.image_gen_role_name = None
+        bot.save_settings()
+        await interaction.response.send_message(
+            "✅ Required image generation role cleared. Only server Administrators can generate/edit images.",
+            ephemeral=True,
+        )
+        return
+
+    if role is None:
+        current_role = bot._get_image_role_display(getattr(interaction, "guild", None))
+        await interaction.response.send_message(
+            f"Current image generation permission setting: **{current_role}**.",
+            ephemeral=True,
+        )
+        return
+
+    bot.image_gen_role_id = role.id
+    bot.image_gen_role_name = role.name
+    bot.save_settings()
+    await interaction.response.send_message(
+        f"✅ Users with the **@{role.name}** role (or server Administrators) can now generate and edit images.",
+        ephemeral=True,
+    )
+
+
+@app_commands.command(name="imagelimit", description="Set the per-user daily image generation limit (Admin only).")
+@app_commands.describe(limit="Maximum successful image generations/edits per user per day (0 - 100).")
+@app_commands.default_permissions(administrator=True)
+async def image_limit_command(interaction: discord.Interaction, limit: int):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    if limit < 0 or limit > 100:
+        await interaction.response.send_message("❌ Daily image limit must be between 0 and 100.", ephemeral=True)
+        return
+
+    bot = interaction.client
+    bot.image_gen_daily_limit = limit
+    bot.save_settings()
+    if limit == 0:
+        await interaction.response.send_message("✅ Daily image limit set to **0** (image generation disabled).", ephemeral=True)
+    else:
+        await interaction.response.send_message(
+            f"✅ Daily image generation limit updated to **{limit}** per user per day (failed generations do not count).",
+            ephemeral=True,
+        )
+
+
+@app_commands.command(name="imagethinking", description="Set the thinking level for image generation/editing (Admin only).")
+@app_commands.describe(level="Thinking level for image generation models (default: minimal).")
+@app_commands.choices(level=[
+    app_commands.Choice(name="Minimal (Default - Fast)", value="minimal"),
+    app_commands.Choice(name="Medium (Balanced)", value="medium"),
+    app_commands.Choice(name="High (Complex layouts)", value="high"),
+])
+@app_commands.default_permissions(administrator=True)
+async def image_thinking_command(interaction: discord.Interaction, level: app_commands.Choice[str]):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    selected = normalize_image_thinking_level(level.value if hasattr(level, "value") else level)
+    bot.image_gen_thinking_level = selected
+    bot.save_settings()
+    await interaction.response.send_message(
+        f"✅ Image generation thinking level updated to **{selected}**.",
+        ephemeral=True,
+    )
+
+
+@app_commands.command(name="imagine", description="Generate or edit an image (requires allowed role or Admin).")
+@app_commands.describe(
+    prompt="Describe the image to generate or the edits/combination to apply.",
+    transparent="Generate a transparent / partially transparent RGBA PNG (Nano Banana 3).",
+    image="Optional first input image to edit or combine.",
+    image2="Optional second input image to combine (at most 2 input images).",
+)
+async def imagine_command(
+    interaction: discord.Interaction,
+    prompt: str,
+    transparent: bool = False,
+    image: Optional[discord.Attachment] = None,
+    image2: Optional[discord.Attachment] = None,
+):
+    bot = interaction.client
+
+    # Early checks before deferring publicly so denials/quota errors can be clean ephemeral replies
+    allowed, deny_reason = bot.can_user_generate_images(interaction.user, getattr(interaction, "guild", None))
+    if not allowed:
+        await interaction.response.send_message(deny_reason, ephemeral=True)
+        return
+
+    if bot.image_gen_daily_limit <= 0:
+        await interaction.response.send_message("🚫 Image generation is currently disabled (daily limit is set to 0).", ephemeral=True)
+        return
+
+    user_id = getattr(interaction.user, "id", None)
+    if user_id in bot._active_image_gen_users:
+        await interaction.response.send_message(
+            "⏳ You already have an image generation or edit in progress. Please wait for it to finish before starting another one.",
+            ephemeral=True,
+        )
+        return
+
+    used_today = bot.get_user_daily_image_usage(user_id) if user_id is not None else 0
+    if used_today >= bot.image_gen_daily_limit:
+        await interaction.response.send_message(
+            f"🚫 You have reached your daily image generation limit (**{used_today}/{bot.image_gen_daily_limit}**). Your quota resets tomorrow.",
+            ephemeral=True,
+        )
+        return
+
+    attachments_in = [att for att in (image, image2) if att is not None]
+    for att in attachments_in:
+        if not _is_image_attachment(att):
+            await interaction.response.send_message(
+                "⚠️ One of the attached files is not a supported image format (PNG, JPEG, WEBP, or GIF).",
+                ephemeral=True,
+            )
+            return
+
+    await interaction.response.defer(thinking=True)
+
+    async def _resolve_attachments():
+        resolved_list: List[Dict[str, Any]] = []
+        for att in attachments_in:
+            if getattr(att, "size", 0) and att.size > MAX_IMAGE_SIZE:
+                return [], "⚠️ An attached image exceeds the 20MB maximum file size."
+            fetched = await _fetch_image_from_attachment(att)
+            if not fetched:
+                return [], "⚠️ Could not read one of the attached images."
+            resolved_list.append(fetched)
+        return resolved_list, None
+
+    async def _deliver_interaction_image(caption_text: str, img_bytes: bytes, out_filename: str) -> bool:
+        try:
+            await interaction.followup.send(
+                content=caption_text,
+                file=discord.File(io.BytesIO(img_bytes), filename=out_filename),
+            )
+            return True
+        except Exception as send_err:
+            print(f"Error sending /imagine result: {send_err}")
+            return False
+
+    ok, err_msg = await bot._run_image_generation_request(
+        user=interaction.user,
+        guild=getattr(interaction, "guild", None),
+        prompt=prompt,
+        transparent_background=bool(transparent),
+        deliver_callback=_deliver_interaction_image,
+        input_image_resolver=_resolve_attachments,
+    )
+    if not ok and err_msg:
+        await interaction.followup.send(content=err_msg, ephemeral=True)
+
 @app_commands.command(name="help", description="Shows the list of available commands.")
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(title="Bot Commands", description="Here are the available slash commands:", color=discord.Color.green())
@@ -1833,6 +2548,11 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="/model [name]", value="Changes the active model name (Admin only).", inline=False)
     embed.add_field(name="/decisionmodel [name]", value=f"Changes the Gemini decision routing model (Admin only). Default: `{DEFAULT_DECISION_MODEL}`.", inline=False)
     embed.add_field(name="/fallbackmodel [name]", value="Changes the Gemini fallback model (Admin only). Default: `gemini-2.5-flash-lite`.", inline=False)
+    embed.add_field(name="/imagemodel [name]", value=f"Changes the Gemini image generation/editing model (Admin only). Default: `{DEFAULT_GEMINI_IMAGE_MODEL}`.", inline=False)
+    embed.add_field(name="/imagerole [role] [clear]", value="Sets or clears the required role for image generation/editing (Admin only).", inline=False)
+    embed.add_field(name="/imagelimit [0-100]", value="Sets the per-user daily image generation limit (Admin only). Failed attempts don't count.", inline=False)
+    embed.add_field(name="/imagethinking [minimal|medium|high]", value="Sets the thinking level for image generation (Admin only). Default: `minimal`.", inline=False)
+    embed.add_field(name="/imagine [prompt] [transparent] [image] [image2]", value="Generates, edits, or combines images (1K max, optional transparent PNG, up to 2 input images).", inline=False)
     embed.add_field(name="/timeout [seconds] [fallback_seconds]", value="Sets the primary TTFT and optional fallback Gemini timeouts in seconds (Admin only).", inline=False)
     embed.add_field(name="/fallbacktimeout [seconds]", value="Sets the fallback Gemini model timeout in seconds (Admin only).", inline=False)
     embed.add_field(name="/temp [0.0 - 2.0]", value="Sets the model temperature between 0.0 and 2.0 (Admin only). Default is 0.7.", inline=False)
@@ -1845,7 +2565,7 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="/reloadprompts", value="Reloads system prompts and profile pictures from prompts.json.", inline=False)
     embed.add_field(name="/clearhistory", value="Clears the conversation history for this channel.", inline=False)
     embed.add_field(name="/help", value="Shows this help message.", inline=False)
-    embed.add_field(name="Mention the bot (@BotName)", value="Ask the bot a question directly by mentioning it.", inline=False)
+    embed.add_field(name="Mention the bot (@BotName)", value="Ask a question, or ask to generate/edit an image (including transparent PNGs).", inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @app_commands.command(name="clearhistory", description="Clears the conversation history for this channel.")
@@ -1865,6 +2585,11 @@ async def setup(bot: commands.Bot):
     bot.tree.add_command(model_command)
     bot.tree.add_command(decision_model_command)
     bot.tree.add_command(fallback_model_command)
+    bot.tree.add_command(image_model_command)
+    bot.tree.add_command(image_role_command)
+    bot.tree.add_command(image_limit_command)
+    bot.tree.add_command(image_thinking_command)
+    bot.tree.add_command(imagine_command)
     bot.tree.add_command(timeout_command)
     bot.tree.add_command(fallback_timeout_command)
     bot.tree.add_command(temp_command)

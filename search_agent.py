@@ -101,6 +101,86 @@ def extract_article_title(raw_title: str, website_name: str = "") -> str:
     return title or raw_title.strip()
 
 
+_SOURCE_LINE_RE = re.compile(r"^\s*-#\s*Source:\s*.+$", re.IGNORECASE)
+_BOT_FOOTER_LINE_RE = re.compile(r"^\s*-#\s*(?:System prompt|Fallback model used):.*$", re.IGNORECASE)
+
+
+def consolidate_source_citations(content: str) -> str:
+    """
+    Ensures any standalone '-# Source: ...' citation lines appear together at the
+    very end of the content (immediately above any trailing bot metadata footers
+    such as '-# System prompt:' or '-# Fallback model used:'), rather than
+    interleaved between content paragraphs/messages. Lines inside fenced code
+    blocks are left untouched.
+    """
+    if not content or "source:" not in content.lower():
+        return content
+
+    lines = content.splitlines()
+    end_idx = len(lines)
+    trailing_footers: List[str] = []
+    while end_idx > 0:
+        candidate = lines[end_idx - 1]
+        if not candidate.strip():
+            end_idx -= 1
+            continue
+        if _BOT_FOOTER_LINE_RE.match(candidate):
+            trailing_footers.append(candidate.strip())
+            end_idx -= 1
+        else:
+            break
+    trailing_footers.reverse()
+
+    content_lines = lines[:end_idx]
+    body_lines: List[str] = []
+    source_lines: List[str] = []
+    seen_sources = set()
+    in_code_block = False
+    found_any_source = False
+    saw_source_in_content = False
+    has_content_after_source = False
+
+    for line in content_lines:
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            in_code_block = not in_code_block
+            if saw_source_in_content:
+                has_content_after_source = True
+            body_lines.append(line)
+            continue
+
+        if not in_code_block and _SOURCE_LINE_RE.match(line):
+            found_any_source = True
+            saw_source_in_content = True
+            norm_source = line.strip()
+            if norm_source not in seen_sources:
+                seen_sources.add(norm_source)
+                source_lines.append(norm_source)
+        else:
+            if saw_source_in_content and line.strip():
+                has_content_after_source = True
+            body_lines.append(line)
+
+    if not found_any_source or not has_content_after_source:
+        return content
+
+    body_text = "\n".join(body_lines).strip()
+    body_text = re.sub(r"\n{3,}", "\n\n", body_text)
+
+    parts_out: List[str] = []
+    if body_text:
+        parts_out.append(body_text)
+    if source_lines:
+        footer_block = "\n".join(source_lines)
+        if trailing_footers:
+            footer_block = footer_block + "\n" + "\n".join(trailing_footers)
+        parts_out.append(footer_block)
+    elif trailing_footers:
+        parts_out.append("\n".join(trailing_footers))
+
+    return "\n\n".join(parts_out)
+
+
 def format_source_citation(website: str, title: str, url: str) -> str:
     """Formats a source citation as '-# Source: [Website - Title](<URL>)' for Discord (smaller subtext)."""
     clean_url = url.strip().strip("<>").rstrip(".,;")
@@ -185,7 +265,7 @@ def format_response_sources(
             if lines_to_add:
                 response = response.rstrip() + "\n\n" + "\n".join(lines_to_add)
 
-    return response
+    return consolidate_source_citations(response)
 
 
 async def _safe_update_status(status_callback: Optional[Callable[[str], Awaitable[None]]], text: str):

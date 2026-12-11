@@ -175,6 +175,7 @@ class TestWebhookPersonas(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(success)
         webhook.send.assert_called_once_with(
             content="Hello from pirate persona!",
+            wait=True,
             username="Cap'n Jack",
             avatar_url="https://example.com/pirate.png"
         )
@@ -200,6 +201,7 @@ class TestWebhookPersonas(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls[0].kwargs["content"]), 2000)
         self.assertEqual(len(calls[1].kwargs["content"]), 2000)
         self.assertEqual(len(calls[2].kwargs["content"]), 500)
+        self.assertTrue(all(c.kwargs.get("wait") is True for c in calls))
 
     async def test_send_via_webhook_invalid_avatar_retry(self):
         """Verify send_via_webhook retries without avatar_url if Discord rejects the avatar."""
