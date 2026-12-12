@@ -22,7 +22,12 @@ from bot import (
     info_command,
     setup,
 )
-from decision_agent import RoutingDecision, decide_message_routing, prompt_requests_transparency
+from decision_agent import (
+    RoutingDecision,
+    decide_message_routing,
+    prompt_requests_pfp_edit,
+    prompt_requests_transparency,
+)
 from llm_client_gemini import (
     DEFAULT_GEMINI_IMAGE_MODEL,
     DEFAULT_IMAGE_THINKING_LEVEL,
@@ -73,12 +78,17 @@ class _FakeClientSession:
         return False
 
 
-def _make_member(user_id: int, is_admin: bool = False, role_ids=None, name: str = "TestUser"):
+def _make_member(user_id: int, is_admin: bool = False, role_ids=None, name: str = "TestUser", avatar_bytes: bytes = TINY_PNG):
     member = MagicMock()
     member.id = user_id
     member.name = name
+    member.display_name = name
     member.guild_permissions = MagicMock()
     member.guild_permissions.administrator = is_admin
+    avatar = MagicMock()
+    avatar.url = f"https://cdn.discordapp.com/avatars/{user_id}/avatar.png"
+    avatar.read = AsyncMock(return_value=avatar_bytes)
+    member.display_avatar = avatar
     roles = []
     for rid in (role_ids or []):
         r = MagicMock()
@@ -111,6 +121,20 @@ class TestDecisionAgentImageGeneration(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(prompt_requests_transparency("draw a sunset over mountains"))
         self.assertFalse(prompt_requests_transparency("edit this photo to add sunglasses"))
 
+    def test_prompt_requests_pfp_edit_detection(self):
+        self.assertTrue(prompt_requests_pfp_edit("put a santa hat on my pfp"))
+        self.assertTrue(prompt_requests_pfp_edit("make my profile pic look like anime"))
+        self.assertTrue(prompt_requests_pfp_edit("edit my profile picture to have laser eyes"))
+        self.assertTrue(prompt_requests_pfp_edit("remove the background from my avatar"))
+        self.assertTrue(prompt_requests_pfp_edit("give <@12345>'s pfp a cowboy hat"))
+        self.assertTrue(prompt_requests_pfp_edit("combine my pfp and @Alice's pfp"))
+        self.assertTrue(prompt_requests_pfp_edit("put sunglasses on his profile pic"))
+        # Generating a brand-new PFP from scratch should NOT falsely trigger fetching existing PFP
+        self.assertFalse(prompt_requests_pfp_edit("make me a new pfp of a cool cyberpunk dragon"))
+        self.assertFalse(prompt_requests_pfp_edit("generate a profile pic of a cute fox"))
+        self.assertFalse(prompt_requests_pfp_edit("draw an avatar of a knight"))
+        self.assertFalse(prompt_requests_pfp_edit("draw Avatar the Last Airbender"))
+
     async def test_decisions_api_asks_image_generation_and_transparency(self):
         captured = {}
 
@@ -136,8 +160,10 @@ class TestDecisionAgentImageGeneration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(decision)
         self.assertIn("image_generation", captured["questions"])
         self.assertIn("transparent_background", captured["questions"])
+        self.assertIn("use_user_pfp", captured["questions"])
         self.assertTrue(decision.needs_image_generation)
         self.assertTrue(decision.wants_transparent_background)
+        self.assertFalse(decision.wants_user_pfp)
         self.assertFalse(decision.needs_web_search)
 
     def test_parse_decisions_api_enforces_transparent_invariant(self):
@@ -712,6 +738,161 @@ class TestBotImageGenerationControls(unittest.IsolatedAsyncioTestCase):
         self.assertIn("🎨 Image Generation", fields)
         self.assertIn("gemini-3.1-flash-image", fields["🎨 Image Generation"])
         self.assertIn("1K", fields["🎨 Image Generation"])
+
+    async def test_pfp_editing_own_mentioned_replied_and_imagine(self):
+        guild = _make_guild({555: "Artists"})
+        channel = MagicMock()
+        channel.id = 8001
+        self.bot.image_gen_daily_limit = 5
+
+        bob_bytes = TINY_PNG + b"BOB"
+        alice_bytes = TINY_PNG + b"ALICE"
+        bob = _make_member(60, is_admin=False, role_ids=[555], name="Bob", avatar_bytes=bob_bytes)
+        alice = _make_member(61, is_admin=False, role_ids=[555], name="Alice", avatar_bytes=alice_bytes)
+        bot_mention = MagicMock()
+        bot_mention.id = 999999
+
+        ok_res = ImageGenerationResult(
+            image_bytes=TINY_PNG,
+            mime_type="image/png",
+            model_used="gemini-nano-banana-3",
+            image_size="1K",
+            thinking_level="minimal",
+        )
+        self.bot.should_respond = AsyncMock(return_value=True)
+        self.bot.send_via_webhook = AsyncMock(return_value=True)
+
+        # 1. User edits their own PFP with no attached image
+        msg1 = MagicMock(spec=discord.Message)
+        msg1.author = bob
+        msg1.guild = guild
+        msg1.channel = channel
+        msg1.content = "<@999999> put a santa hat on my pfp"
+        msg1.mentions = [bot_mention]
+        msg1.role_mentions = []
+        msg1.reference = None
+        msg1.attachments = []
+        msg1.embeds = []
+        st1 = MagicMock()
+        st1.edit = AsyncMock()
+        st1.delete = AsyncMock()
+        msg1.reply = AsyncMock(return_value=st1)
+
+        dec_pfp = RoutingDecision(needs_image_generation=True, wants_user_pfp=True)
+        with patch("bot.decide_message_routing", new=AsyncMock(return_value=dec_pfp)), \
+             patch("bot.generate_gemini_image", new=AsyncMock(return_value=ok_res)) as mock_gen1:
+            await self.bot.on_message(msg1)
+
+        mock_gen1.assert_called_once()
+        kw1 = mock_gen1.call_args.kwargs
+        self.assertEqual(len(kw1["input_images"]), 1)
+        self.assertEqual(kw1["input_images"][0]["data"], bob_bytes)
+        self.assertIn("Bob's current Discord profile picture", kw1["prompt"])
+        self.assertEqual(self.bot.send_via_webhook.call_args.kwargs["filename"], "edited_image.png")
+
+        # 2. User combines their own PFP and a mentioned user's PFP (2 images)
+        msg2 = MagicMock(spec=discord.Message)
+        msg2.author = bob
+        msg2.guild = guild
+        msg2.channel = channel
+        msg2.content = "<@999999> combine my pfp and <@61>'s pfp into a movie poster"
+        msg2.mentions = [bot_mention, alice]
+        msg2.role_mentions = []
+        msg2.reference = None
+        msg2.attachments = []
+        msg2.embeds = []
+        st2 = MagicMock()
+        st2.edit = AsyncMock()
+        st2.delete = AsyncMock()
+        msg2.reply = AsyncMock(return_value=st2)
+
+        with patch("bot.decide_message_routing", new=AsyncMock(return_value=dec_pfp)), \
+             patch("bot.generate_gemini_image", new=AsyncMock(return_value=ok_res)) as mock_gen2:
+            await self.bot.on_message(msg2)
+
+        mock_gen2.assert_called_once()
+        kw2 = mock_gen2.call_args.kwargs
+        self.assertEqual(len(kw2["input_images"]), 2)
+        self.assertEqual(kw2["input_images"][0]["data"], bob_bytes)
+        self.assertEqual(kw2["input_images"][1]["data"], alice_bytes)
+        self.assertIn("Alice", kw2["prompt"])
+        self.assertNotIn("<@61>", kw2["prompt"])
+
+        # 3. User replies to Alice's message and asks to edit "her pfp"
+        ref_msg = MagicMock(spec=discord.Message)
+        ref_msg.author = alice
+        ref_msg.content = "hello everyone"
+        ref_msg.attachments = []
+        ref_msg.embeds = []
+
+        msg3 = MagicMock(spec=discord.Message)
+        msg3.author = bob
+        msg3.guild = guild
+        msg3.channel = channel
+        msg3.content = "<@999999> give her pfp cool sunglasses"
+        msg3.mentions = [bot_mention]
+        msg3.role_mentions = []
+        msg3.reference = MagicMock()
+        msg3.reference.message_id = 123456
+        msg3.reference.type = None
+        msg3.reference.resolved = ref_msg
+        msg3.attachments = []
+        msg3.embeds = []
+        st3 = MagicMock()
+        st3.edit = AsyncMock()
+        st3.delete = AsyncMock()
+        msg3.reply = AsyncMock(return_value=st3)
+
+        with patch("bot.decide_message_routing", new=AsyncMock(return_value=dec_pfp)), \
+             patch("bot.generate_gemini_image", new=AsyncMock(return_value=ok_res)) as mock_gen3:
+            await self.bot.on_message(msg3)
+
+        mock_gen3.assert_called_once()
+        kw3 = mock_gen3.call_args.kwargs
+        self.assertEqual(len(kw3["input_images"]), 1)
+        self.assertEqual(kw3["input_images"][0]["data"], alice_bytes)
+
+        # 4. 2 attached images + "my pfp" = 3 images -> blocked by 2-image cap without consuming quota
+        usage_before = self.bot.get_user_daily_image_usage(60)
+        att_x = MagicMock(filename="x.png", content_type="image/png", size=len(TINY_PNG), read=AsyncMock(return_value=TINY_PNG))
+        att_y = MagicMock(filename="y.png", content_type="image/png", size=len(TINY_PNG), read=AsyncMock(return_value=TINY_PNG))
+        msg4 = MagicMock(spec=discord.Message)
+        msg4.author = bob
+        msg4.guild = guild
+        msg4.channel = channel
+        msg4.content = "<@999999> combine these two images with my pfp"
+        msg4.mentions = [bot_mention]
+        msg4.role_mentions = []
+        msg4.reference = None
+        msg4.attachments = [att_x, att_y]
+        msg4.embeds = []
+        st4 = MagicMock()
+        st4.edit = AsyncMock()
+        st4.delete = AsyncMock()
+        msg4.reply = AsyncMock(return_value=st4)
+
+        with patch("bot.decide_message_routing", new=AsyncMock(return_value=dec_pfp)), \
+             patch("bot.generate_gemini_image", new=AsyncMock(return_value=ok_res)) as mock_gen4:
+            await self.bot.on_message(msg4)
+
+        mock_gen4.assert_not_called()
+        self.assertEqual(self.bot.get_user_daily_image_usage(60), usage_before)
+        self.assertIn("at most **2** input images", st4.edit.call_args_list[-1].kwargs["content"])
+
+        # 5. /imagine with "my pfp" automatically fetches caller's PFP
+        im_inter = MagicMock()
+        im_inter.client = self.bot
+        im_inter.guild = guild
+        im_inter.user = bob
+        im_inter.response = MagicMock(defer=AsyncMock(), send_message=AsyncMock())
+        im_inter.followup = MagicMock(send=AsyncMock())
+
+        with patch("bot.generate_gemini_image", new=AsyncMock(return_value=ok_res)) as mock_gen5:
+            await imagine_command.callback(im_inter, prompt="put a gold crown on my pfp", transparent=False, image=None, image2=None)
+
+        mock_gen5.assert_called_once()
+        self.assertEqual(len(mock_gen5.call_args.kwargs["input_images"]), 1)
+        self.assertEqual(mock_gen5.call_args.kwargs["input_images"][0]["data"], bob_bytes)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from decision_agent import (
     RoutingDecision,
     DEFAULT_DECISION_MODEL,
     prompt_requests_transparency,
+    prompt_requests_pfp_edit,
 )
 from llm_client_gemini import (
     generate_gemini_image,
@@ -127,6 +128,55 @@ async def _fetch_image_from_attachment(attachment: Any) -> Optional[Dict[str, An
         if url:
             return await _fetch_image_from_url(url)
         return None
+
+
+async def _fetch_user_avatar_image(user: Any) -> Optional[Dict[str, Any]]:
+    """
+    Fetches a Discord user/member's display avatar as a static PNG image dict suitable for image editing.
+    Supports real discord.Asset objects (converting animated avatars to 1024px PNG) as well as mock avatars.
+    """
+    avatar = getattr(user, "display_avatar", None) or getattr(user, "avatar", None)
+    if avatar is None:
+        return None
+
+    display_name = getattr(user, "display_name", None) or getattr(user, "name", None) or "user"
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(display_name)).strip("_") or "user"
+    owner_id = getattr(user, "id", None)
+
+    target_asset = avatar
+    if isinstance(avatar, discord.Asset):
+        try:
+            target_asset = avatar.replace(format="png", size=1024)
+        except Exception:
+            target_asset = avatar
+
+    read_fn = getattr(target_asset, "read", None)
+    if callable(read_fn):
+        try:
+            res = read_fn()
+            if inspect.isawaitable(res):
+                res = await res
+            if isinstance(res, (bytes, bytearray)) and res:
+                return {
+                    "data": bytes(res),
+                    "mime_type": "image/png",
+                    "filename": f"{safe_name}_pfp.png",
+                    "pfp_owner": str(display_name),
+                    "pfp_owner_id": owner_id,
+                }
+        except Exception as exc:
+            print(f"Error reading avatar asset for {display_name}: {exc}")
+
+    avatar_url = getattr(target_asset, "url", None)
+    if isinstance(avatar_url, str) and avatar_url.startswith(("http://", "https://")):
+        fetched = await _fetch_image_from_url(avatar_url)
+        if fetched:
+            fetched["filename"] = f"{safe_name}_pfp.png"
+            fetched["pfp_owner"] = str(display_name)
+            fetched["pfp_owner_id"] = owner_id
+            return fetched
+
+    return None
 
 
 DISCORD_BOT_USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
@@ -1227,6 +1277,140 @@ class LLMBot(commands.Bot):
 
         return extracted, None
 
+    def _resolve_pfp_target_users(
+        self,
+        prompt: str,
+        author: Any,
+        mentions: Optional[List[Any]] = None,
+        referenced_message: Optional[Any] = None,
+        guild: Optional[Any] = None,
+    ) -> List[Any]:
+        """
+        Determines which Discord user(s)' profile pictures should be fetched when a prompt
+        asks to edit/combine profile pictures (e.g., 'my pfp', '@Alice's pfp', 'their pfp', 'your pfp').
+        """
+        text = prompt or ""
+        asks_own = bool(re.search(
+            r"\b(?:my|our)\s+(?:current\s+|discord\s+)?(?:pfps?|p\.f\.p\.?s?|profile\s+(?:pics?|pictures?|photos?|images?)|avatars?)\b",
+            text,
+            re.IGNORECASE,
+        ))
+        asks_bot = bool(re.search(
+            r"\byour\s+(?:current\s+|discord\s+)?(?:pfps?|p\.f\.p\.?s?|profile\s+(?:pics?|pictures?|photos?|images?)|avatars?)\b",
+            text,
+            re.IGNORECASE,
+        ))
+        asks_other_pronoun = bool(re.search(
+            r"\b(?:their|his|her|that)\s+(?:current\s+|discord\s+)?(?:pfps?|p\.f\.p\.?s?|profile\s+(?:pics?|pictures?|photos?|images?)|avatars?)\b",
+            text,
+            re.IGNORECASE,
+        ))
+
+        bot_id = getattr(self.user, "id", None) if self.user else None
+        mentioned_users: List[Any] = []
+        seen_ids = set()
+
+        def _add_unique(u: Any, target_list: List[Any]):
+            if u is None:
+                return
+            uid = getattr(u, "id", None)
+            key = uid if uid is not None else id(u)
+            if key not in seen_ids:
+                seen_ids.add(key)
+                target_list.append(u)
+
+        # Collect non-bot mentioned users from message.mentions
+        if isinstance(mentions, (list, tuple)):
+            for m_user in mentions:
+                m_id = getattr(m_user, "id", None)
+                if bot_id is not None and m_id == bot_id:
+                    continue
+                _add_unique(m_user, mentioned_users)
+
+        # Also resolve raw <@12345> mentions in prompt (e.g. from /imagine)
+        for m in re.finditer(r"<@!?(\d+)>", text):
+            uid = int(m.group(1))
+            if bot_id is not None and uid == bot_id:
+                continue
+            if uid in seen_ids:
+                continue
+            resolved = None
+            if guild is not None and hasattr(guild, "get_member"):
+                resolved = guild.get_member(uid)
+            if resolved is None and hasattr(self, "get_user"):
+                resolved = self.get_user(uid)
+            if resolved is not None:
+                _add_unique(resolved, mentioned_users)
+
+        targets: List[Any] = []
+        target_ids = set()
+
+        def _append_target(u: Any):
+            if u is None:
+                return
+            uid = getattr(u, "id", None)
+            key = uid if uid is not None else id(u)
+            if key not in target_ids:
+                target_ids.add(key)
+                targets.append(u)
+
+        if asks_own:
+            _append_target(author)
+
+        for m_user in mentioned_users:
+            _append_target(m_user)
+
+        if asks_bot and self.user is not None:
+            _append_target(self.user)
+
+        if referenced_message is not None:
+            ref_author = getattr(referenced_message, "author", None)
+            if ref_author is not None and asks_other_pronoun:
+                _append_target(ref_author)
+
+        if not targets and author is not None:
+            _append_target(author)
+
+        return targets
+
+    async def _fetch_pfp_images_for_prompt(
+        self,
+        prompt: str,
+        author: Any,
+        mentions: Optional[List[Any]] = None,
+        referenced_message: Optional[Any] = None,
+        guild: Optional[Any] = None,
+        existing_count: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        """
+        Resolves and downloads profile picture(s) referenced by a PFP edit prompt.
+        Enforces MAX_IMAGE_GENERATION_INPUT_IMAGES across existing + PFP images.
+        """
+        target_users = self._resolve_pfp_target_users(
+            prompt=prompt,
+            author=author,
+            mentions=mentions,
+            referenced_message=referenced_message,
+            guild=guild,
+        )
+        total_expected = existing_count + len(target_users)
+        if total_expected > MAX_IMAGE_GENERATION_INPUT_IMAGES:
+            return (
+                [],
+                f"⚠️ Image editing supports at most **{MAX_IMAGE_GENERATION_INPUT_IMAGES}** input images at a time "
+                f"(found **{total_expected}**). Please submit at most {MAX_IMAGE_GENERATION_INPUT_IMAGES} images.",
+            )
+
+        pfp_images: List[Dict[str, Any]] = []
+        for target in target_users:
+            img = await _fetch_user_avatar_image(target)
+            if img is None:
+                t_name = getattr(target, "display_name", None) or getattr(target, "name", None) or "that user"
+                return [], f"⚠️ Could not fetch the profile picture for **{t_name}**."
+            pfp_images.append(img)
+
+        return pfp_images, None
+
     async def _run_image_generation_request(
         self,
         user: Any,
@@ -1319,6 +1503,31 @@ class LLMBot(commands.Bot):
                 ]
                 if remaining_words:
                     clean_prompt = " ".join(remaining_words).strip()
+
+            # Replace raw Discord mention IDs for fetched PFP owners and label input images for clarity
+            pfp_labeled = [
+                (idx, img) for idx, img in enumerate(resolved_input_images, 1)
+                if isinstance(img, dict) and img.get("pfp_owner")
+            ]
+            if pfp_labeled:
+                for _, img in pfp_labeled:
+                    owner_id = img.get("pfp_owner_id")
+                    owner_name = img.get("pfp_owner")
+                    if owner_id is not None and owner_name:
+                        clean_prompt = clean_prompt.replace(f"<@!{owner_id}>", str(owner_name)).replace(f"<@{owner_id}>", str(owner_name))
+
+                if len(resolved_input_images) == 1:
+                    owner_name = pfp_labeled[0][1]["pfp_owner"]
+                    ref_note = f"[Reference: The provided image is {owner_name}'s current Discord profile picture (pfp).]"
+                else:
+                    label_bits = []
+                    for idx, img in enumerate(resolved_input_images, 1):
+                        if isinstance(img, dict) and img.get("pfp_owner"):
+                            label_bits.append(f"Image {idx} is {img['pfp_owner']}'s Discord profile picture (pfp)")
+                        else:
+                            label_bits.append(f"Image {idx} is an attached image")
+                    ref_note = f"[Reference: {'; '.join(label_bits)}.]"
+                clean_prompt = f"{ref_note}\n\n{clean_prompt}"
 
             wants_transparent = bool(transparent_background or prompt_requests_transparency(clean_prompt))
             has_input_images = len(resolved_input_images) > 0
@@ -1584,15 +1793,37 @@ class LLMBot(commands.Bot):
                         if status_msg:
                             await status_msg.edit(content=text)
 
+                    wants_pfp = bool(
+                        getattr(routing_decision, "wants_user_pfp", False)
+                        or prompt_requests_pfp_edit(img_gen_prompt)
+                    )
+
                     async def _resolve_msg_input_image():
-                        if not media_context["has_any_media_candidates"]:
-                            return [], None
-                        return await self._extract_input_images_for_generation(
-                            message=message,
-                            referenced_message=referenced_message,
-                            curr_media_info=curr_media_info,
-                            ref_media_info=ref_media_info,
-                        )
+                        extracted_imgs: List[Dict[str, Any]] = []
+                        if media_context["has_any_media_candidates"]:
+                            extracted_imgs, ext_err = await self._extract_input_images_for_generation(
+                                message=message,
+                                referenced_message=referenced_message,
+                                curr_media_info=curr_media_info,
+                                ref_media_info=ref_media_info,
+                            )
+                            if ext_err:
+                                return [], ext_err
+
+                        if wants_pfp:
+                            pfp_imgs, pfp_err = await self._fetch_pfp_images_for_prompt(
+                                prompt=img_gen_prompt,
+                                author=message.author,
+                                mentions=getattr(message, "mentions", None),
+                                referenced_message=referenced_message,
+                                guild=getattr(message, "guild", None),
+                                existing_count=len(extracted_imgs),
+                            )
+                            if pfp_err:
+                                return [], pfp_err
+                            extracted_imgs.extend(pfp_imgs)
+
+                        return extracted_imgs, None
 
                     async def _deliver_msg_image(caption_text: str, img_bytes: bytes, out_filename: str) -> bool:
                         profile = self.get_prompt_profile(self.prompt_name)
@@ -2517,6 +2748,18 @@ async def imagine_command(
             if not fetched:
                 return [], "⚠️ Could not read one of the attached images."
             resolved_list.append(fetched)
+        if prompt_requests_pfp_edit(prompt):
+            pfp_imgs, pfp_err = await bot._fetch_pfp_images_for_prompt(
+                prompt=prompt,
+                author=interaction.user,
+                mentions=None,
+                referenced_message=None,
+                guild=getattr(interaction, "guild", None),
+                existing_count=len(resolved_list),
+            )
+            if pfp_err:
+                return [], pfp_err
+            resolved_list.extend(pfp_imgs)
         return resolved_list, None
 
     async def _deliver_interaction_image(caption_text: str, img_bytes: bytes, out_filename: str) -> bool:

@@ -23,6 +23,7 @@ class RoutingDecision:
     needs_image_processing: bool = False
     needs_image_generation: bool = False
     wants_transparent_background: bool = False
+    wants_user_pfp: bool = False
     decision_model_used: Optional[str] = None
     decision_provider: Optional[str] = None
     decision_fallback_used: bool = False
@@ -49,12 +50,32 @@ _TRANSPARENCY_REQUEST_RE = re.compile(
     re.IGNORECASE,
 )
 
+_EXISTING_PFP_REF_RE = re.compile(
+    r"(?:"
+    r"\b(?:my|our|his|her|their|your|this|that)\s+(?:current\s+|discord\s+)?(?:pfps?|p\.f\.p\.?s?|profile\s+(?:pics?|pictures?|photos?|images?)|avatars?)\b|"
+    r"(?:<@!?\d+>|@\S+|\b[a-zA-Z0-9_]+)['’]s\s+(?:current\s+|discord\s+)?(?:pfps?|p\.f\.p\.?s?|profile\s+(?:pics?|pictures?|photos?|images?)|avatars?)\b|"
+    r"\bthe\s+(?:pfp|p\.f\.p\.?|profile\s+(?:pic|picture|photo|image))\b|"
+    r"\bdiscord\s+(?:pfps?|profile\s+(?:pics?|pictures?|photos?|images?)|avatars?)\b"
+    r")",
+    re.IGNORECASE,
+)
+
 
 def prompt_requests_transparency(prompt: Optional[str]) -> bool:
     """Detects explicit natural-language requests for transparent or partially transparent PNG output."""
     if not prompt or not isinstance(prompt, str):
         return False
     return bool(_TRANSPARENCY_REQUEST_RE.search(prompt))
+
+
+def prompt_requests_pfp_edit(prompt: Optional[str]) -> bool:
+    """
+    Detects natural-language requests that refer to an existing user's Discord profile picture
+    (e.g. 'my pfp', '@User's profile pic', 'their avatar') rather than generating a new pfp from scratch.
+    """
+    if not prompt or not isinstance(prompt, str):
+        return False
+    return bool(_EXISTING_PFP_REF_RE.search(prompt))
 
 
 def get_default_decision_model() -> str:
@@ -191,6 +212,7 @@ def parse_routing_decision(
     needs_image_processing = has_media
     needs_image_generation = False
     wants_transparent_background = False
+    wants_user_pfp = False
 
     if parsed_dict is not None:
         ws_key = next(
@@ -228,6 +250,13 @@ def parse_routing_decision(
         if trans_key is not None:
             wants_transparent_background = _coerce_bool(parsed_dict[trans_key], default=False)
 
+        pfp_key = next(
+            (k for k in ("use_user_pfp", "wants_user_pfp", "edit_pfp", "user_pfp") if k in parsed_dict),
+            None
+        )
+        if pfp_key is not None:
+            wants_user_pfp = _coerce_bool(parsed_dict[pfp_key], default=False)
+
         # If a non-empty search query was returned without explicit web_search=false, treat as search needed
         if ws_key is None and search_query:
             needs_web_search = True
@@ -257,6 +286,10 @@ def parse_routing_decision(
         if trans_match:
             wants_transparent_background = _coerce_bool(trans_match.group(1), default=False)
 
+        pfp_match = re.search(r"(?:USE_USER_PFP|USER_PFP|EDIT_PFP)\s*:\s*(true|false|yes|no)", raw_str, re.IGNORECASE)
+        if pfp_match:
+            wants_user_pfp = _coerce_bool(pfp_match.group(1), default=False)
+
     # Enforce invariants
     if not allow_web_search:
         needs_web_search = False
@@ -270,8 +303,10 @@ def parse_routing_decision(
     if not allow_image_generation:
         needs_image_generation = False
         wants_transparent_background = False
+        wants_user_pfp = False
     elif not needs_image_generation:
         wants_transparent_background = False
+        wants_user_pfp = False
 
     return RoutingDecision(
         needs_web_search=needs_web_search,
@@ -279,6 +314,7 @@ def parse_routing_decision(
         needs_image_processing=needs_image_processing,
         needs_image_generation=needs_image_generation,
         wants_transparent_background=wants_transparent_background,
+        wants_user_pfp=wants_user_pfp,
         raw_response=raw_str
     )
 
@@ -315,15 +351,21 @@ def _build_decision_system_prompt(
     if allow_image_generation:
         gen_rule = (
             "- image_generation: true ONLY if the user is explicitly asking to generate, create, draw, render, "
-            "design, or make a new image, OR asking to edit, modify, restyle, or remove the background from an "
-            "attached/replied-to image. Otherwise false (describing/analyzing/reading an image is image_processing, NOT image_generation).\n"
+            "design, or make a new image, OR asking to edit, modify, restyle, combine, or remove the background "
+            "from an attached/replied-to image OR a user's Discord profile picture (pfp/avatar). Otherwise false "
+            "(describing/analyzing/reading an image is image_processing, NOT image_generation).\n"
             "- transparent_background: true if image_generation is true AND the user asks for a transparent or "
             "partially transparent background, alpha transparency, background removal, no background, or an isolated "
             "cutout/sticker/icon on transparency. Otherwise false.\n"
+            "- use_user_pfp: true if image_generation is true AND the user asks to edit, modify, restyle, or combine "
+            "their own or another user's existing Discord profile picture (pfp/profile pic/avatar), e.g. 'put a hat "
+            "on my pfp' or 'give @User's pfp laser eyes'. false if generating a brand-new pfp from scratch (e.g. "
+            "'make me a new pfp of a dragon') or not referencing an existing profile picture.\n"
         )
         schema = (
             '{"web_search": true/false, "search_query": "concise query or null", '
-            '"image_processing": true/false, "image_generation": true/false, "transparent_background": true/false}'
+            '"image_processing": true/false, "image_generation": true/false, '
+            '"transparent_background": true/false, "use_user_pfp": true/false}'
         )
     else:
         gen_rule = ""
@@ -393,13 +435,14 @@ def _build_decisions_api_questions(
             "type": "noul",
             "instructions": (
                 "Is the user explicitly asking the bot to generate, create, draw, render, or make a new image, "
-                "or to edit, modify, restyle, or remove the background from an attached/replied-to image?"
+                "or to edit, modify, restyle, combine, or remove the background from an attached/replied-to image "
+                "or a user's Discord profile picture (pfp/avatar)?"
             ),
             "criteria": {
                 "true_description": (
                     "The user explicitly asks to generate, create, draw, paint, render, design, or make an image, "
-                    "illustration, icon, logo, or sticker, OR asks to edit, modify, alter, restyle, or remove the "
-                    "background from an existing attached or replied-to image."
+                    "illustration, icon, logo, or sticker, OR asks to edit, modify, alter, restyle, combine, or remove "
+                    "the background from an existing attached/replied-to image or a user's profile picture / pfp / avatar."
                 ),
                 "false_description": (
                     "Normal text chat, questions, summaries, coding, ASCII art, or asking to describe, read, "
@@ -422,6 +465,25 @@ def _build_decisions_api_questions(
                 "false_description": (
                     "The user wants a normal opaque image with a regular scene or solid background, "
                     "or is not asking to generate or edit an image."
+                ),
+            },
+        }
+        questions["use_user_pfp"] = {
+            "type": "noul",
+            "instructions": (
+                "If the user is asking to generate or edit an image, are they asking to edit, modify, restyle, "
+                "or combine an existing Discord user's profile picture (pfp / profile pic / avatar), rather than "
+                "generating a brand-new profile picture from scratch?"
+            ),
+            "criteria": {
+                "true_description": (
+                    "The user asks to modify, edit, restyle, add elements to, remove the background from, or combine "
+                    "their own or another mentioned/replied-to user's existing profile picture, pfp, or Discord avatar "
+                    "(e.g., 'put a hat on my pfp', 'make my profile pic anime', 'give @User's pfp laser eyes')."
+                ),
+                "false_description": (
+                    "The user wants a brand-new pfp generated from scratch (e.g., 'make me a new pfp of a dragon'), "
+                    "or is not referencing an existing user's profile picture."
                 ),
             },
         }
@@ -479,6 +541,7 @@ def parse_decisions_api_response(
 
     needs_image_generation = False
     wants_transparent_background = False
+    wants_user_pfp = False
     if allow_image_generation and "image_generation" in answers:
         needs_image_generation = _extract_noul_bool(
             answers["image_generation"],
@@ -488,6 +551,12 @@ def parse_decisions_api_response(
         if needs_image_generation and "transparent_background" in answers:
             wants_transparent_background = _extract_noul_bool(
                 answers["transparent_background"],
+                threshold=threshold,
+                default=False,
+            )
+        if needs_image_generation and "use_user_pfp" in answers:
+            wants_user_pfp = _extract_noul_bool(
+                answers["use_user_pfp"],
                 threshold=threshold,
                 default=False,
             )
@@ -503,6 +572,7 @@ def parse_decisions_api_response(
         needs_image_processing=needs_image_processing,
         needs_image_generation=needs_image_generation,
         wants_transparent_background=wants_transparent_background,
+        wants_user_pfp=wants_user_pfp,
         raw_response=raw_str,
     )
 
@@ -608,9 +678,11 @@ async def decide_message_routing(
     failure_reason: Optional[str] = None if can_try_gemini else "GEMINI_API_KEY missing"
 
     def _apply_transparency_fallback(decision: RoutingDecision) -> RoutingDecision:
-        if decision.needs_image_generation and not decision.wants_transparent_background:
-            if prompt_requests_transparency(prompt):
+        if decision.needs_image_generation:
+            if not decision.wants_transparent_background and prompt_requests_transparency(prompt):
                 decision.wants_transparent_background = True
+            if not decision.wants_user_pfp and prompt_requests_pfp_edit(prompt):
+                decision.wants_user_pfp = True
         return decision
 
     # 1. Try Gemini decision model (even when main provider is LMSTUDIO)
