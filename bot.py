@@ -28,7 +28,7 @@ from llm_client_gemini import (
     normalize_image_thinking_level,
 )
 from search_agent import consolidate_source_citations
-from datetime import datetime
+from datetime import datetime, timezone
 import io
 import json
 import inspect
@@ -45,6 +45,9 @@ MAX_HISTORY = int(os.getenv("MAX_HISTORY", 20))
 SUPPORTED_IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp', '.gif')
 MAX_IMAGE_SIZE = 20 * 1024 * 1024  # 20MB limit
 MAX_IMAGES = 5
+MAX_EMBED_TEXT_CHARS = 6000
+EMBED_UNFURL_WAIT_TIMEOUT = 2.0
+EMBED_UNFURL_FALLBACK_DELAY = 0.8
 
 
 # Backward compatibility patch for discord.py versions < 2.5 that do not parse message_snapshots
@@ -212,6 +215,225 @@ async def _fetch_image_from_url(url: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _clean_str(val: Any) -> str:
+    """Returns val.strip() if val is a str, otherwise an empty string (avoids str() on mocks)."""
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _get_attr_or_key(obj: Any, key: str) -> Any:
+    """Safely fetches a key from a dict or an attribute from an object."""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _get_message_snapshots(msg: Any) -> List[Any]:
+    """Returns forwarded message snapshots as a list, guarding against non-sequence mocks."""
+    if msg is None:
+        return []
+    raw = getattr(msg, "message_snapshots", None)
+    if not isinstance(raw, (list, tuple)):
+        raw = getattr(msg, "snapshots", None)
+    return list(raw) if isinstance(raw, (list, tuple)) else []
+
+
+def _unpack_snapshot(snapshot: Any) -> Tuple[str, Any, Any]:
+    """Extracts (content, attachments, embeds) from a MessageSnapshot object or raw dict."""
+    if isinstance(snapshot, dict):
+        inner = snapshot.get("message", snapshot) if isinstance(snapshot.get("message"), dict) else snapshot
+        return _clean_str(inner.get("content")), inner.get("attachments"), inner.get("embeds")
+    return (
+        _clean_str(getattr(snapshot, "content", None)),
+        getattr(snapshot, "attachments", None),
+        getattr(snapshot, "embeds", None),
+    )
+
+
+def _extract_forwarded_text_from_message(msg: Any) -> str:
+    """Joins non-empty text captions across all forwarded message snapshots on msg."""
+    texts: List[str] = []
+    for snapshot in _get_message_snapshots(msg):
+        content, _, _ = _unpack_snapshot(snapshot)
+        if content:
+            texts.append(content)
+    return " ".join(texts)
+
+
+def _has_visible_text(text: str) -> bool:
+    """Returns True if text contains characters other than whitespace or zero-width spaces."""
+    return bool(text.replace("\u200b", "").strip())
+
+
+def _format_single_embed_text(embed: Any) -> str:
+    """
+    Formats readable text fields from a Discord embed (object or dict).
+    Returns an empty string for pure media/gifv embeds without substantive text.
+    """
+    if embed is None:
+        return ""
+
+    provider_name = _clean_str(_get_attr_or_key(_get_attr_or_key(embed, "provider"), "name"))
+    author_name = _clean_str(_get_attr_or_key(_get_attr_or_key(embed, "author"), "name"))
+    title = _clean_str(_get_attr_or_key(embed, "title"))
+    description = _clean_str(_get_attr_or_key(embed, "description"))
+    footer_text = _clean_str(_get_attr_or_key(_get_attr_or_key(embed, "footer"), "text"))
+    url = _clean_str(_get_attr_or_key(embed, "url"))
+
+    formatted_fields: List[str] = []
+    raw_fields = _get_attr_or_key(embed, "fields")
+    if isinstance(raw_fields, (list, tuple)):
+        for field in raw_fields:
+            f_name = _clean_str(_get_attr_or_key(field, "name"))
+            f_val = _clean_str(_get_attr_or_key(field, "value"))
+            has_name = _has_visible_text(f_name)
+            has_val = _has_visible_text(f_val)
+            if has_name and has_val:
+                if "\n" in f_val:
+                    formatted_fields.append(f"{f_name}:\n{f_val}")
+                else:
+                    formatted_fields.append(f"{f_name}: {f_val}")
+            elif has_name:
+                formatted_fields.append(f_name)
+            elif has_val:
+                formatted_fields.append(f_val)
+
+    timestamp_str = ""
+    raw_ts = _get_attr_or_key(embed, "timestamp")
+    if isinstance(raw_ts, datetime):
+        if raw_ts.tzinfo is not None:
+            timestamp_str = raw_ts.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        else:
+            timestamp_str = raw_ts.strftime("%Y-%m-%d %H:%M")
+    elif isinstance(raw_ts, str) and raw_ts.strip():
+        timestamp_str = raw_ts.strip()
+
+    has_substantive_text = (
+        _has_visible_text(author_name)
+        or _has_visible_text(title)
+        or _has_visible_text(description)
+        or bool(formatted_fields)
+        or _has_visible_text(footer_text)
+    )
+    if not has_substantive_text:
+        return ""
+
+    header = f"[Embed ({provider_name})]" if _has_visible_text(provider_name) else "[Embed]"
+    lines: List[str] = [header]
+    if _has_visible_text(author_name):
+        lines.append(f"Author: {author_name}")
+    if _has_visible_text(title) and title != author_name:
+        lines.append(f"Title: {title}")
+    if _has_visible_text(description):
+        lines.append(f"Description: {description}")
+    lines.extend(formatted_fields)
+    if _has_visible_text(footer_text):
+        lines.append(f"Footer: {footer_text}")
+    if timestamp_str:
+        lines.append(f"Timestamp: {timestamp_str}")
+    if url:
+        lines.append(f"URL: {url}")
+
+    return "\n".join(lines)
+
+
+def _extract_embed_text_from_source(embeds: Any, seen_blocks: Optional[Set[str]] = None) -> List[str]:
+    """Extracts unique formatted text blocks from a sequence of embeds."""
+    if not isinstance(embeds, (list, tuple)):
+        return []
+    blocks: List[str] = []
+    tracker = seen_blocks if seen_blocks is not None else set()
+    for embed in embeds:
+        block = _format_single_embed_text(embed)
+        if block and block not in tracker:
+            tracker.add(block)
+            blocks.append(block)
+    return blocks
+
+
+def _extract_embed_text_from_message(msg: Any, extra_embeds: Optional[List[Any]] = None) -> str:
+    """Extracts and truncates readable text from message embeds, fallback event embeds, and forwarded snapshots."""
+    seen_blocks: Set[str] = set()
+    blocks: List[str] = []
+
+    if msg is not None:
+        blocks.extend(_extract_embed_text_from_source(getattr(msg, "embeds", None), seen_blocks))
+    if extra_embeds:
+        blocks.extend(_extract_embed_text_from_source(extra_embeds, seen_blocks))
+    if msg is not None:
+        for snapshot in _get_message_snapshots(msg):
+            _, _, snap_embeds = _unpack_snapshot(snapshot)
+            blocks.extend(_extract_embed_text_from_source(snap_embeds, seen_blocks))
+
+    if not blocks:
+        return ""
+
+    combined = "\n\n".join(blocks)
+    if len(combined) > MAX_EMBED_TEXT_CHARS:
+        combined = combined[:MAX_EMBED_TEXT_CHARS] + "\n...[embed text truncated]"
+    return combined
+
+
+def _message_has_unsuppressed_urls(msg: Any) -> bool:
+    """Returns True if msg has at least one http(s) URL that is not wrapped in <...> or embed-suppressed."""
+    if msg is None:
+        return False
+    content = getattr(msg, "content", None)
+    if not isinstance(content, str) or not content:
+        return False
+
+    flags = getattr(msg, "flags", None)
+    if flags is not None and getattr(flags, "suppress_embeds", False) is True:
+        return False
+
+    for match in re.finditer(r'https?://[^\s<>"\'`]+', content):
+        start, end = match.start(), match.end()
+        wrapped = start > 0 and content[start - 1] == "<" and end < len(content) and content[end] == ">"
+        if not wrapped:
+            return True
+    return False
+
+
+def _is_urls_only_text(text: str) -> bool:
+    """Returns True if text is non-empty and consists solely of http(s) URLs."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    tokens = text.split()
+    for token in tokens:
+        cleaned = token.lstrip("<").rstrip(">")
+        cleaned = re.sub(r'[.,;:!?)]+$', '', cleaned)
+        if not re.fullmatch(r'https?://[^\s<>"\'`]+', cleaned):
+            return False
+    return True
+
+
+def _format_reply_context(
+    ref_author_name: str,
+    clean_ref_content: str,
+    ref_embed_text: str,
+    is_only_media_link: bool = False,
+    has_ref_images: bool = False,
+) -> str:
+    """Formats the context prefix for a message that replies to another message."""
+    has_ref_text = bool(clean_ref_content and not is_only_media_link)
+    if has_ref_text and ref_embed_text:
+        return (
+            f"[Context: Replying to a message by {ref_author_name}: \"{clean_ref_content}\"\n"
+            f"Embedded content in referenced message:\n{ref_embed_text}]"
+        )
+    if has_ref_text:
+        return f"[Context: Replying to a message by {ref_author_name}: \"{clean_ref_content}\"]"
+    if ref_embed_text:
+        return (
+            f"[Context: Replying to a message by {ref_author_name} with embedded content:\n"
+            f"{ref_embed_text}]"
+        )
+    if has_ref_images:
+        return f"[Context: Replying to an image posted by {ref_author_name}]"
+    return ""
+
+
 async def _extract_images_from_source(
     attachments: Optional[List[Any]],
     embeds: Optional[List[Any]],
@@ -233,24 +455,19 @@ async def _extract_images_from_source(
                     return
 
     # 2. Embeds
-    if len(current_images) < max_images and embeds:
+    if len(current_images) < max_images and isinstance(embeds, (list, tuple)) and embeds:
         for embed in embeds:
-            urls_to_try = []
-            if getattr(embed, "image", None):
-                if getattr(embed.image, "proxy_url", None):
-                    urls_to_try.append(embed.image.proxy_url)
-                if getattr(embed.image, "url", None) and embed.image.url != embed.image.proxy_url:
-                    urls_to_try.append(embed.image.url)
-            if getattr(embed, "thumbnail", None):
-                if getattr(embed.thumbnail, "proxy_url", None):
-                    urls_to_try.append(embed.thumbnail.proxy_url)
-                if getattr(embed.thumbnail, "url", None) and embed.thumbnail.url != embed.thumbnail.proxy_url:
-                    urls_to_try.append(embed.thumbnail.url)
-            if getattr(embed, "video", None):
-                if getattr(embed.video, "proxy_url", None):
-                    urls_to_try.append(embed.video.proxy_url)
-                if getattr(embed.video, "url", None) and embed.video.url != embed.video.proxy_url:
-                    urls_to_try.append(embed.video.url)
+            urls_to_try: List[str] = []
+            for key in ("image", "thumbnail", "video"):
+                media_obj = _get_attr_or_key(embed, key)
+                if media_obj is None:
+                    continue
+                proxy_url = _get_attr_or_key(media_obj, "proxy_url")
+                direct_url = _get_attr_or_key(media_obj, "url")
+                if isinstance(proxy_url, str) and proxy_url:
+                    urls_to_try.append(proxy_url)
+                if isinstance(direct_url, str) and direct_url and direct_url != proxy_url:
+                    urls_to_try.append(direct_url)
 
             for u in urls_to_try:
                 if not u or u in seen_urls:
@@ -279,15 +496,21 @@ async def _extract_images_from_source(
                     return
 
 
-async def _extract_images_from_message(msg: discord.Message) -> List[Dict[str, Any]]:
+async def _extract_images_from_message(
+    msg: discord.Message,
+    extra_embeds: Optional[List[Any]] = None,
+) -> List[Dict[str, Any]]:
     """Extracts images from message attachments, embeds, direct media URLs, and forwarded message snapshots."""
     images: List[Dict[str, Any]] = []
     seen_urls = set()
 
+    msg_embeds = getattr(msg, "embeds", None)
+    effective_embeds = msg_embeds if isinstance(msg_embeds, (list, tuple)) and msg_embeds else extra_embeds
+
     # 1. Extract from the direct message
     await _extract_images_from_source(
         attachments=getattr(msg, "attachments", None),
-        embeds=getattr(msg, "embeds", None),
+        embeds=effective_embeds,
         content=getattr(msg, "content", None),
         seen_urls=seen_urls,
         current_images=images,
@@ -296,19 +519,10 @@ async def _extract_images_from_message(msg: discord.Message) -> List[Dict[str, A
 
     # 2. Extract from forwarded message snapshots (Discord Message Forwarding)
     if len(images) < MAX_IMAGES:
-        snapshots = getattr(msg, "message_snapshots", None) or getattr(msg, "snapshots", None) or []
-        for snapshot in snapshots:
+        for snapshot in _get_message_snapshots(msg):
             if len(images) >= MAX_IMAGES:
                 break
-            snap_attachments = getattr(snapshot, "attachments", None)
-            snap_embeds = getattr(snapshot, "embeds", None)
-            snap_content = getattr(snapshot, "content", None)
-            if isinstance(snapshot, dict):
-                inner_msg = snapshot.get("message", snapshot)
-                snap_attachments = snap_attachments or inner_msg.get("attachments")
-                snap_embeds = snap_embeds or inner_msg.get("embeds")
-                snap_content = snap_content or inner_msg.get("content")
-
+            snap_content, snap_attachments, snap_embeds = _unpack_snapshot(snapshot)
             await _extract_images_from_source(
                 attachments=snap_attachments,
                 embeds=snap_embeds,
@@ -354,21 +568,25 @@ def _inspect_source_media(
 
     if isinstance(embeds, (list, tuple)):
         for emb in embeds:
-            if isinstance(emb, dict):
-                has_media = any(emb.get(k) for k in ("image", "thumbnail", "video"))
-                title = emb.get("title") or emb.get("type") or "media embed"
-            else:
-                img_obj = getattr(emb, "image", None)
-                thumb_obj = getattr(emb, "thumbnail", None)
-                vid_obj = getattr(emb, "video", None)
-                has_media = any(
-                    isinstance(getattr(obj, "url", None), str) or isinstance(getattr(obj, "proxy_url", None), str)
-                    for obj in (img_obj, thumb_obj, vid_obj)
-                    if obj is not None
-                )
-                title = getattr(emb, "title", None) or getattr(emb, "type", None) or "media embed"
+            has_media = False
+            for key in ("image", "thumbnail", "video"):
+                media_obj = _get_attr_or_key(emb, key)
+                if isinstance(media_obj, dict):
+                    if isinstance(media_obj.get("url"), str) or isinstance(media_obj.get("proxy_url"), str):
+                        has_media = True
+                        break
+                elif media_obj is not None:
+                    if isinstance(getattr(media_obj, "url", None), str) or isinstance(getattr(media_obj, "proxy_url", None), str):
+                        has_media = True
+                        break
             if has_media:
-                embed_descriptions.append(str(title) if isinstance(title, str) else "media embed")
+                label = (
+                    _clean_str(_get_attr_or_key(emb, "title"))
+                    or _clean_str(_get_attr_or_key(_get_attr_or_key(emb, "author"), "name"))
+                    or _clean_str(_get_attr_or_key(emb, "type"))
+                    or "media embed"
+                )
+                embed_descriptions.append(label)
 
     if isinstance(content, str) and content:
         for raw_u in re.findall(r'https?://[^\s<>"\'`]+', content):
@@ -384,7 +602,7 @@ def _inspect_source_media(
     }
 
 
-def _inspect_message_media(msg: Any) -> Dict[str, Any]:
+def _inspect_message_media(msg: Any, extra_embeds: Optional[List[Any]] = None) -> Dict[str, Any]:
     """
     Collects lightweight metadata about potential images/media in a Discord message
     (attachments, embeds, URLs, and forwarded snapshots) without network downloads.
@@ -398,31 +616,20 @@ def _inspect_message_media(msg: Any) -> Dict[str, Any]:
             "has_media": False,
         }
 
+    msg_embeds = getattr(msg, "embeds", None)
+    effective_embeds = msg_embeds if isinstance(msg_embeds, (list, tuple)) and msg_embeds else extra_embeds
+
     direct = _inspect_source_media(
         attachments=getattr(msg, "attachments", None),
-        embeds=getattr(msg, "embeds", None),
+        embeds=effective_embeds,
         content=getattr(msg, "content", None),
     )
-
-    raw_snaps = getattr(msg, "message_snapshots", None)
-    if not isinstance(raw_snaps, (list, tuple)):
-        raw_snaps = getattr(msg, "snapshots", None)
-    snapshots = raw_snaps if isinstance(raw_snaps, (list, tuple)) else []
 
     snap_att_count = 0
     snap_emb_count = 0
     snap_url_count = 0
-    for snapshot in snapshots:
-        if isinstance(snapshot, dict):
-            inner_msg = snapshot.get("message", snapshot)
-            s_att = inner_msg.get("attachments")
-            s_emb = inner_msg.get("embeds")
-            s_cnt = inner_msg.get("content")
-        else:
-            s_att = getattr(snapshot, "attachments", None)
-            s_emb = getattr(snapshot, "embeds", None)
-            s_cnt = getattr(snapshot, "content", None)
-
+    for snapshot in _get_message_snapshots(msg):
+        s_cnt, s_att, s_emb = _unpack_snapshot(snapshot)
         snap_info = _inspect_source_media(s_att, s_emb, s_cnt)
         snap_att_count += len(snap_info["image_attachments"])
         snap_emb_count += len(snap_info["embeds"])
@@ -1240,6 +1447,8 @@ class LLMBot(commands.Bot):
         referenced_message: Optional[discord.Message],
         curr_media_info: Dict[str, Any],
         ref_media_info: Dict[str, Any],
+        already_refetched_current: bool = False,
+        extra_curr_embeds: Optional[List[Any]] = None,
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """
         Extracts up to MAX_IMAGE_GENERATION_INPUT_IMAGES (2) input images from the current
@@ -1253,15 +1462,15 @@ class LLMBot(commands.Bot):
             curr_attachments = getattr(message, "attachments", None)
             curr_embeds = getattr(message, "embeds", None)
             has_atts = isinstance(curr_attachments, (list, tuple)) and bool(curr_attachments)
-            has_embs = isinstance(curr_embeds, (list, tuple)) and bool(curr_embeds)
-            if not has_atts and not has_embs and curr_media_info.get("urls"):
-                await asyncio.sleep(0.8)
+            has_embs = (isinstance(curr_embeds, (list, tuple)) and bool(curr_embeds)) or bool(extra_curr_embeds)
+            if not already_refetched_current and not has_atts and not has_embs and curr_media_info.get("urls"):
+                await asyncio.sleep(EMBED_UNFURL_FALLBACK_DELAY)
                 try:
                     message = await message.channel.fetch_message(message.id)
                 except Exception as e:
                     print(f"Could not re-fetch message for embeds: {e}")
 
-            curr_imgs = await _extract_images_from_message(message)
+            curr_imgs = await _extract_images_from_message(message, extra_embeds=extra_curr_embeds)
             extracted.extend(curr_imgs)
 
         if referenced_message is not None and ref_media_info.get("has_media"):
@@ -1650,31 +1859,46 @@ class LLMBot(commands.Bot):
 
         if await self.should_respond(message):
             status_msg = None
+            embed_wait_task = None
             try:
                 raw_prompt = message.content.replace(f'<@!{self.user.id}>', '').replace(f'<@{self.user.id}>', '')
                 for role in message.role_mentions:
                     raw_prompt = raw_prompt.replace(f'<@&{role.id}>', '')
                 raw_prompt = raw_prompt.replace('@everyone', '').replace('@here', '').strip()
 
-                curr_media_info = _inspect_message_media(message)
+                curr_embeds_raw = getattr(message, "embeds", None)
+                has_curr_embeds = isinstance(curr_embeds_raw, (list, tuple)) and bool(curr_embeds_raw)
+                needs_embed_unfurl_wait = (not has_curr_embeds) and _message_has_unsuppressed_urls(message)
+                extra_curr_embeds: List[Any] = []
+                already_refetched_current = False
 
-                # Extract any forwarded text caption from current message snapshots
-                raw_curr_snaps = getattr(message, "message_snapshots", None)
-                if not isinstance(raw_curr_snaps, (list, tuple)):
-                    raw_curr_snaps = getattr(message, "snapshots", None)
-                curr_snapshots = raw_curr_snaps if isinstance(raw_curr_snaps, (list, tuple)) else []
-                forwarded_caption = ""
-                if curr_snapshots:
-                    curr_texts = []
-                    for s in curr_snapshots:
-                        c = getattr(s, "content", "") if hasattr(s, "content") else str(s.get("content", ""))
-                        if c and c.strip():
-                            curr_texts.append(c.strip())
-                    forwarded_caption = " ".join(curr_texts)
+                if needs_embed_unfurl_wait:
+                    is_ready_fn = getattr(self, "is_ready", None)
+                    wait_for_fn = getattr(self, "wait_for", None)
+                    if callable(is_ready_fn) and is_ready_fn() is True and callable(wait_for_fn):
+                        def _embed_edit_check(payload: Any) -> bool:
+                            return (
+                                getattr(payload, "message_id", None) == message.id
+                                and isinstance(getattr(payload, "data", None), dict)
+                                and bool(payload.data.get("embeds"))
+                            )
+
+                        embed_wait_task = asyncio.create_task(
+                            wait_for_fn(
+                                "raw_message_edit",
+                                check=_embed_edit_check,
+                                timeout=EMBED_UNFURL_WAIT_TIMEOUT,
+                            )
+                        )
+
+                curr_media_info = _inspect_message_media(message)
+                forwarded_caption = _extract_forwarded_text_from_message(message)
+                curr_embed_text = _extract_embed_text_from_message(message)
 
                 # Inspect referenced message metadata (without downloading images yet)
                 referenced_message = None
                 clean_ref_content = ""
+                ref_embed_text = ""
                 ref_media_info = _inspect_message_media(None)
                 if message.reference and getattr(message.reference, "message_id", None):
                     ref_type = getattr(message.reference, "type", None)
@@ -1686,34 +1910,98 @@ class LLMBot(commands.Bot):
 
                     if not is_forward_ref:
                         try:
-                            referenced_message = getattr(message.reference, "resolved", None)
-                            if not isinstance(referenced_message, discord.Message):
-                                referenced_message = await message.channel.fetch_message(message.reference.message_id)
+                            resolved_ref = getattr(message.reference, "resolved", None)
+                            ref_from_resolved = isinstance(resolved_ref, discord.Message)
+                            referenced_message = resolved_ref if ref_from_resolved else await message.channel.fetch_message(message.reference.message_id)
+
+                            if referenced_message is not None and ref_from_resolved:
+                                ref_embeds_raw = getattr(referenced_message, "embeds", None)
+                                has_ref_embeds = isinstance(ref_embeds_raw, (list, tuple)) and bool(ref_embeds_raw)
+                                if not has_ref_embeds and _message_has_unsuppressed_urls(referenced_message):
+                                    fetch_fn = getattr(message.channel, "fetch_message", None)
+                                    if callable(fetch_fn):
+                                        try:
+                                            res = fetch_fn(message.reference.message_id)
+                                            if inspect.isawaitable(res):
+                                                refetched_ref = await res
+                                                if refetched_ref is not None:
+                                                    referenced_message = refetched_ref
+                                        except Exception as ref_err:
+                                            print(f"Could not re-fetch referenced message for embeds: {ref_err}")
 
                             if referenced_message is not None:
                                 ref_media_info = _inspect_message_media(referenced_message)
-                                clean_ref_content = referenced_message.content.strip() if referenced_message.content else ""
+                                raw_ref_content = getattr(referenced_message, "content", None)
+                                clean_ref_content = raw_ref_content.strip() if isinstance(raw_ref_content, str) else ""
                                 # Strip footer subtexts from bot responses (e.g., -# System prompt: ... or -# Fallback model used: ...)
                                 clean_ref_content = re.sub(r'(?m)^-#\s*(?:System prompt|Fallback model used):.*$', '', clean_ref_content).strip()
 
                                 # If referenced message is a forwarded message, its caption/text may be inside its snapshots
                                 if not clean_ref_content:
-                                    raw_ref_snaps = getattr(referenced_message, "message_snapshots", None)
-                                    if not isinstance(raw_ref_snaps, (list, tuple)):
-                                        raw_ref_snaps = getattr(referenced_message, "snapshots", None)
-                                    ref_snapshots = raw_ref_snaps if isinstance(raw_ref_snaps, (list, tuple)) else []
-                                    ref_texts = []
-                                    for s in ref_snapshots:
-                                        c = getattr(s, "content", "") if hasattr(s, "content") else str(s.get("content", ""))
-                                        if c and c.strip():
-                                            ref_texts.append(c.strip())
-                                    clean_ref_content = " ".join(ref_texts)
+                                    clean_ref_content = _extract_forwarded_text_from_message(referenced_message)
+
+                                ref_embed_text = _extract_embed_text_from_message(referenced_message)
                         except discord.NotFound:
                             print("Referenced message not found (it might have been deleted).")
                             referenced_message = None
                         except Exception as e:
                             print(f"Error fetching referenced message: {e}")
                             referenced_message = None
+
+                # Send early status reply so the user gets instant visual feedback
+                early_status = (
+                    "⏳ Analyzing request..."
+                    if (self.grounding_enabled or bool(curr_media_info["has_media"] or ref_media_info["has_media"]))
+                    else "⏳ Generating response..."
+                )
+                status_msg = await message.reply(early_status, mention_author=False)
+
+                # Wait briefly for Discord to unfurl link embeds on the current message before routing
+                if needs_embed_unfurl_wait:
+                    curr_embeds_now = getattr(message, "embeds", None)
+                    if not (isinstance(curr_embeds_now, (list, tuple)) and curr_embeds_now):
+                        raw_event_embeds = None
+                        if embed_wait_task is not None:
+                            try:
+                                payload = await embed_wait_task
+                                payload_data = getattr(payload, "data", None)
+                                if isinstance(payload_data, dict) and isinstance(payload_data.get("embeds"), list):
+                                    raw_event_embeds = payload_data["embeds"]
+                            except asyncio.TimeoutError:
+                                pass
+                            except Exception as wait_err:
+                                print(f"Error waiting for embed unfurl event: {wait_err}")
+                        else:
+                            await asyncio.sleep(EMBED_UNFURL_FALLBACK_DELAY)
+
+                        fetch_fn = getattr(message.channel, "fetch_message", None)
+                        if callable(fetch_fn):
+                            try:
+                                res = fetch_fn(message.id)
+                                if inspect.isawaitable(res):
+                                    refetched_msg = await res
+                                    if refetched_msg is not None:
+                                        message = refetched_msg
+                            except Exception as e:
+                                print(f"Could not re-fetch message for embeds: {e}")
+                        already_refetched_current = True
+
+                        refetched_embeds = getattr(message, "embeds", None)
+                        if not (isinstance(refetched_embeds, (list, tuple)) and refetched_embeds) and raw_event_embeds:
+                            from_dict = getattr(getattr(discord, "Embed", None), "from_dict", None)
+                            for raw_emb in raw_event_embeds:
+                                if isinstance(raw_emb, dict) and callable(from_dict):
+                                    try:
+                                        extra_curr_embeds.append(from_dict(raw_emb))
+                                        continue
+                                    except Exception:
+                                        pass
+                                extra_curr_embeds.append(raw_emb)
+                    elif embed_wait_task is not None and not embed_wait_task.done():
+                        embed_wait_task.cancel()
+
+                    curr_media_info = _inspect_message_media(message, extra_embeds=extra_curr_embeds)
+                    curr_embed_text = _extract_embed_text_from_message(message, extra_embeds=extra_curr_embeds)
 
                 media_context = {
                     "has_any_media_candidates": bool(curr_media_info["has_media"] or ref_media_info["has_media"]),
@@ -1723,31 +2011,31 @@ class LLMBot(commands.Bot):
                     "prompt_is_empty": not bool(raw_prompt.strip()),
                 }
 
-                # Send early status reply so the user gets instant visual feedback
-                early_status = (
-                    "⏳ Analyzing request..."
-                    if (self.grounding_enabled or media_context["has_any_media_candidates"])
-                    else "⏳ Generating response..."
-                )
-                status_msg = await message.reply(early_status, mention_author=False)
-
-                if not raw_prompt and not forwarded_caption and not media_context["has_any_media_candidates"]:
+                if not raw_prompt and not forwarded_caption and not curr_embed_text and not ref_embed_text and not media_context["has_any_media_candidates"]:
                     await status_msg.edit(content="You mentioned me, but didn't ask anything or provide an image! How can I help?")
                     return
 
-                # Assemble decision prompt from reply context, forwarded caption, and user prompt
-                decision_prompt = raw_prompt
-                if referenced_message is not None and clean_ref_content:
-                    decision_prompt = (
-                        f"[Context: Replying to a message by {referenced_message.author.name}: \"{clean_ref_content}\"]\n\n"
-                        f"{decision_prompt}"
+                if curr_embed_text or ref_embed_text:
+                    embed_chars = len(curr_embed_text) + len(ref_embed_text)
+                    print(f"Extracted {embed_chars} char(s) of embed text (current={len(curr_embed_text)}, referenced={len(ref_embed_text)})")
+
+                # Assemble decision prompt from reply context, forwarded caption, embed text, and user prompt
+                decision_parts: List[str] = []
+                if referenced_message is not None:
+                    ref_ctx = _format_reply_context(
+                        ref_author_name=referenced_message.author.name,
+                        clean_ref_content=clean_ref_content,
+                        ref_embed_text=ref_embed_text,
                     )
+                    if ref_ctx:
+                        decision_parts.append(ref_ctx)
                 if forwarded_caption:
-                    decision_prompt = (
-                        f"[Forwarded text: \"{forwarded_caption}\"]\n\n{decision_prompt}"
-                        if decision_prompt
-                        else f"[Forwarded text: \"{forwarded_caption}\"]"
-                    )
+                    decision_parts.append(f"[Forwarded text: \"{forwarded_caption}\"]")
+                if curr_embed_text:
+                    decision_parts.append(f"[Embedded content in message:\n{curr_embed_text}]")
+                if raw_prompt:
+                    decision_parts.append(raw_prompt)
+                decision_prompt = "\n\n".join(decision_parts)
 
                 # Check user's prompt for banned words before calling decision model
                 if decision_prompt and self.contains_banned_word(decision_prompt):
@@ -1806,6 +2094,8 @@ class LLMBot(commands.Bot):
                                 referenced_message=referenced_message,
                                 curr_media_info=curr_media_info,
                                 ref_media_info=ref_media_info,
+                                already_refetched_current=already_refetched_current,
+                                extra_curr_embeds=extra_curr_embeds,
                             )
                             if ext_err:
                                 return [], ext_err
@@ -1883,8 +2173,13 @@ class LLMBot(commands.Bot):
                     should_process_images = bool(
                         routing_decision.needs_image_processing and media_context["has_any_media_candidates"]
                     )
-                    # Safety guard: if user uploaded image attachment(s) with no text, always process images
-                    if not raw_prompt and not forwarded_caption and curr_media_info["image_attachments"]:
+                    # Safety guard: if user sent a bare mention with image attachments, media embeds, or replied media, always process images
+                    if not raw_prompt and not forwarded_caption and (
+                        curr_media_info["image_attachments"]
+                        or curr_media_info["embeds"]
+                        or curr_media_info["snapshot_media"]["has_media"]
+                        or ref_media_info["has_media"]
+                    ):
                         should_process_images = True
                 else:
                     should_process_images = bool(media_context["has_any_media_candidates"])
@@ -1912,20 +2207,20 @@ class LLMBot(commands.Bot):
                             )
                         )
 
-                    # If current message has URLs but no attachments or embeds yet, wait briefly for Discord to unfurl embeds
+                    # If current message has URLs but no attachments or embeds yet (and wasn't already refetched), wait briefly for Discord to unfurl embeds
                     curr_attachments = getattr(message, "attachments", None)
                     curr_embeds = getattr(message, "embeds", None)
                     has_atts = isinstance(curr_attachments, (list, tuple)) and bool(curr_attachments)
-                    has_embs = isinstance(curr_embeds, (list, tuple)) and bool(curr_embeds)
-                    if not has_atts and not has_embs and curr_media_info["urls"]:
-                        await asyncio.sleep(0.8)
+                    has_embs = (isinstance(curr_embeds, (list, tuple)) and bool(curr_embeds)) or bool(extra_curr_embeds)
+                    if not already_refetched_current and not has_atts and not has_embs and curr_media_info["urls"]:
+                        await asyncio.sleep(EMBED_UNFURL_FALLBACK_DELAY)
                         try:
                             message = await message.channel.fetch_message(message.id)
                         except Exception as e:
                             print(f"Could not re-fetch message for embeds: {e}")
 
                     # Extract images from current message
-                    current_images = await _extract_images_from_message(message)
+                    current_images = await _extract_images_from_message(message, extra_embeds=extra_curr_embeds)
                     if current_images:
                         for img in current_images:
                             if len(images) < MAX_IMAGES:
@@ -1942,21 +2237,46 @@ class LLMBot(commands.Bot):
                         if not remaining_words:
                             prompt = ""
 
-                # Assemble final prompt with reply context and forwarded caption
+                # If prompt is solely URL(s) and we already extracted structured embed text for it, clear the bare URL
+                if curr_embed_text and _is_urls_only_text(prompt):
+                    prompt = ""
+
+                user_question = prompt.strip()
+
+                # Assemble final prompt with reply context, forwarded caption, and embedded text
+                prompt_parts: List[str] = []
                 if referenced_message is not None:
-                    if clean_ref_content and not is_only_media_link:
-                        context_str = f"[Context: Replying to a message by {referenced_message.author.name}: \"{clean_ref_content}\"]\n\n"
-                        prompt = context_str + prompt
-                        print(f"Added reply context from {referenced_message.author.name}")
-                    elif ref_images:
-                        context_str = f"[Context: Replying to an image posted by {referenced_message.author.name}]\n\n"
-                        prompt = context_str + prompt
+                    context_str = _format_reply_context(
+                        ref_author_name=referenced_message.author.name,
+                        clean_ref_content=clean_ref_content,
+                        ref_embed_text=ref_embed_text,
+                        is_only_media_link=is_only_media_link,
+                        has_ref_images=bool(ref_images),
+                    )
+                    if context_str:
+                        prompt_parts.append(context_str)
+                        if clean_ref_content and not is_only_media_link:
+                            print(f"Added reply context from {referenced_message.author.name}")
 
                 if forwarded_caption:
-                    if prompt:
-                        prompt = f"[Forwarded text: \"{forwarded_caption}\"]\n\n{prompt}"
-                    else:
-                        prompt = f"[Forwarded text: \"{forwarded_caption}\"]\n\nDescribe this image and comment on the forwarded message."
+                    prompt_parts.append(f"[Forwarded text: \"{forwarded_caption}\"]")
+
+                if curr_embed_text:
+                    prompt_parts.append(f"[Embedded content in message:\n{curr_embed_text}]")
+
+                if user_question:
+                    prompt_parts.append(user_question)
+                elif curr_embed_text or ref_embed_text:
+                    default_embed_instruction = (
+                        "Describe the image and respond to or summarize the embedded content above."
+                        if images
+                        else "Respond to or summarize the embedded content above."
+                    )
+                    prompt_parts.append(default_embed_instruction)
+                elif forwarded_caption:
+                    prompt_parts.append("Describe this image and comment on the forwarded message.")
+
+                prompt = "\n\n".join(prompt_parts)
 
                 if not prompt and not images:
                     await status_msg.edit(content="You mentioned me, but didn't ask anything or provide an image! How can I help?")
@@ -2138,6 +2458,13 @@ class LLMBot(commands.Bot):
                         pass
                 else:
                     await message.channel.send(f"⚠️ An unexpected error occurred: {e}")
+            finally:
+                if embed_wait_task is not None and not embed_wait_task.done():
+                    embed_wait_task.cancel()
+                    try:
+                        await embed_wait_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
 
 # --- Slash Commands ---
 # (The rest of the slash commands remain the same)

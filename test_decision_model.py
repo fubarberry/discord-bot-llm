@@ -41,15 +41,54 @@ except ImportError:
             self.value = value
             self.inline = inline
 
+    class _FakeEmbedProxy:
+        def __init__(self, data=None):
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    setattr(self, k, v)
+
+        def __getattr__(self, name):
+            return None
+
     class _FakeEmbed:
         def __init__(self, title="", description="", color=None):
             self.title = title
             self.description = description
             self.color = color
             self.fields = []
+            self.author = None
+            self.footer = None
+            self.provider = None
+            self.url = None
+            self.timestamp = None
+            self.image = None
+            self.thumbnail = None
+            self.video = None
+            self.type = None
 
         def add_field(self, name, value, inline=False):
             self.fields.append(_FakeField(name, value, inline))
+
+        @classmethod
+        def from_dict(cls, data):
+            if not isinstance(data, dict):
+                return cls()
+            emb = cls(
+                title=data.get("title") or "",
+                description=data.get("description") or "",
+                color=data.get("color"),
+            )
+            emb.url = data.get("url")
+            emb.timestamp = data.get("timestamp")
+            emb.type = data.get("type")
+            for key in ("author", "footer", "provider", "image", "thumbnail", "video"):
+                val = data.get(key)
+                if isinstance(val, dict):
+                    setattr(emb, key, _FakeEmbedProxy(val))
+            for f in data.get("fields") or []:
+                if isinstance(f, dict):
+                    emb.add_field(f.get("name", ""), f.get("value", ""), f.get("inline", False))
+            return emb
 
     class _FakeMessage:
         message_snapshots = []
@@ -136,6 +175,10 @@ except ImportError:
     discord_mod.Interaction = MagicMock
     discord_mod.Thread = type("Thread", (), {})
     discord_mod.Webhook = type("Webhook", (), {})
+    discord_mod.Role = type("Role", (), {})
+    discord_mod.Attachment = type("Attachment", (), {})
+    discord_mod.Asset = type("Asset", (), {})
+    discord_mod.File = MagicMock
     discord_mod.NotFound = _FakeNotFound
     discord_mod.HTTPException = _FakeHTTPException
     discord_mod.abc = MagicMock()
