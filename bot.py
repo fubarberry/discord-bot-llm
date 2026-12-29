@@ -20,6 +20,9 @@ from decision_agent import (
 )
 from llm_client_gemini import (
     generate_gemini_image,
+    model_supports_agentic_video,
+    upload_gemini_file,
+    delete_gemini_file,
     DEFAULT_GEMINI_IMAGE_MODEL,
     MAX_IMAGE_GENERATION_SIZE,
     MAX_IMAGE_GENERATION_INPUT_IMAGES,
@@ -27,17 +30,59 @@ from llm_client_gemini import (
     VALID_IMAGE_THINKING_LEVELS,
     normalize_image_thinking_level,
 )
+from media_utils import (
+    VIDEO_MODE_AGENTIC,
+    VIDEO_MODE_AUDIO_ONLY,
+    VIDEO_MODE_TRANSCRIPT_ONLY,
+    VIDEO_MODE_OFF,
+    VALID_VIDEO_MODES,
+    MAX_AUDIO_FILE_SIZE,
+    MAX_VIDEO_FILE_SIZE,
+    MAX_VIDEOS_PER_REQUEST,
+    MAX_AUDIO_PER_REQUEST,
+    DEFAULT_LOCAL_VIDEO_MAX_DURATION,
+    DEFAULT_EXTERNAL_VIDEO_MAX_DURATION,
+    DEFAULT_AUDIO_MAX_DURATION,
+    DEFAULT_VIDEO_DAILY_LIMIT,
+    DEFAULT_AUDIO_DAILY_LIMIT,
+    DEFAULT_VIDEO_COOLDOWN_SECONDS,
+    DEFAULT_MEDIA_CACHE_TTL_SECONDS,
+    MAX_MEDIA_CACHE_ENTRIES,
+    MAX_CACHED_SUMMARY_CHARS,
+    MAX_GLOBAL_CONCURRENT_MEDIA,
+    normalize_video_mode,
+    format_video_mode,
+    format_duration,
+    parse_timestamp_clip,
+    is_audio_attachment,
+    is_video_attachment,
+    infer_audio_mime,
+    infer_video_mime,
+    extract_youtube_video_id,
+    is_youtube_url,
+    canonicalize_youtube_url,
+    is_direct_video_url,
+    is_direct_audio_url,
+    build_media_dedup_key,
+    probe_local_media_duration,
+    probe_youtube_metadata,
+)
 from search_agent import consolidate_source_citations
 from pricing import build_api_call_record, format_usd, summarize_request_cost
 from datetime import datetime, timezone
 import io
 import json
 import inspect
+import time
 from typing import List, Dict, Optional, Any, Tuple, Set
 import random
 import re
 import os
 import aiohttp
+
+# Stub-safe base class for interactive Discord Views (offline test stubs may omit discord.ui)
+_DISCORD_UI = getattr(discord, "ui", None)
+_BaseDiscordView = getattr(_DISCORD_UI, "View", object)
 
 # The maximum number of messages to keep in the history for each channel.
 # This is set via the MAX_HISTORY environment variable.
@@ -49,6 +94,17 @@ MAX_IMAGES = 5
 MAX_EMBED_TEXT_CHARS = 6000
 EMBED_UNFURL_WAIT_TIMEOUT = 2.0
 EMBED_UNFURL_FALLBACK_DELAY = 0.8
+MAX_PROCESSED_MEDIA_PER_CHANNEL = 30
+UNKNOWN_AUDIO_DURATION_MAX_BYTES = 2 * 1024 * 1024
+POPULAR_GEMINI_VIDEO_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-2.5-flash-lite",
+]
 
 
 # Backward compatibility patch for discord.py versions < 2.5 that do not parse message_snapshots
@@ -435,13 +491,114 @@ def _format_reply_context(
     return ""
 
 
+def _is_youtube_thumbnail_url(url: Optional[str]) -> bool:
+    """Returns True if a URL belongs to YouTube thumbnail CDNs."""
+    if not url or not isinstance(url, str):
+        return False
+    lowered = url.lower()
+    return "ytimg.com/" in lowered or "img.youtube.com/" in lowered
+
+
+async def _fetch_media_bytes_from_url(
+    url: str,
+    max_size: int,
+    timeout: float = 20.0,
+) -> Tuple[Optional[bytes], str, Optional[str]]:
+    """
+    Streams bytes from a URL with a hard max_size byte cap to prevent OOM.
+    Returns (bytes_or_None, content_type, error_msg_or_None).
+    """
+    try:
+        headers = {"User-Agent": BROWSER_USER_AGENT}
+        async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+            async with session.get(url, allow_redirects=True) as resp:
+                if resp.status != 200:
+                    return None, "", f"HTTP {resp.status}"
+                ct = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                cl_raw = resp.headers.get("Content-Length")
+                if cl_raw:
+                    try:
+                        if int(cl_raw) > max_size:
+                            mb_limit = max_size / (1024 * 1024)
+                            return None, ct, f"File exceeds the {mb_limit:.0f}MB limit."
+                    except ValueError:
+                        pass
+                chunks: List[bytes] = []
+                total = 0
+                async for chunk in resp.content.iter_chunked(65536):
+                    total += len(chunk)
+                    if total > max_size:
+                        mb_limit = max_size / (1024 * 1024)
+                        return None, ct, f"File exceeds the {mb_limit:.0f}MB limit."
+                    chunks.append(chunk)
+                if total == 0:
+                    return None, ct, "Downloaded file was empty."
+                return b"".join(chunks), ct, None
+    except Exception as exc:
+        return None, "", str(exc)
+
+
+async def _fetch_media_from_attachment(
+    attachment: Any,
+    max_size: int,
+) -> Tuple[Optional[bytes], str, str, Optional[float], Optional[Any], Optional[str]]:
+    """
+    Reads bytes and metadata from a Discord attachment (or dict) with a hard max_size cap.
+    Returns (bytes_or_None, content_type, filename, duration_hint, attachment_id, error_or_None).
+    """
+    if isinstance(attachment, dict):
+        ct = str(attachment.get("content_type") or "")
+        fn = str(attachment.get("filename") or "media")
+        size = attachment.get("size") or 0
+        dur_hint = attachment.get("duration")
+        att_id = attachment.get("id")
+        url = attachment.get("url") or attachment.get("proxy_url")
+        if isinstance(size, (int, float)) and size > max_size:
+            mb_limit = max_size / (1024 * 1024)
+            return None, ct, fn, dur_hint, att_id, f"`{fn}` exceeds the {mb_limit:.0f}MB limit."
+        if url:
+            data, fetched_ct, err = await _fetch_media_bytes_from_url(url, max_size=max_size)
+            return data, (ct or fetched_ct), fn, dur_hint, att_id, err
+        return None, ct, fn, dur_hint, att_id, f"Could not read attachment `{fn}`."
+
+    ct = str(getattr(attachment, "content_type", "") or "")
+    fn = str(getattr(attachment, "filename", "") or "media")
+    size = getattr(attachment, "size", 0) or 0
+    dur_hint = getattr(attachment, "duration", None)
+    if not isinstance(dur_hint, (int, float)) or isinstance(dur_hint, bool):
+        dur_hint = None
+    att_id = getattr(attachment, "id", None)
+    if not isinstance(att_id, (int, str)):
+        att_id = None
+    if isinstance(size, (int, float)) and size > max_size:
+        mb_limit = max_size / (1024 * 1024)
+        return None, ct, fn, dur_hint, att_id, f"`{fn}` exceeds the {mb_limit:.0f}MB limit."
+
+    try:
+        data = await attachment.read()
+        if isinstance(data, (bytes, bytearray)):
+            if len(data) > max_size:
+                mb_limit = max_size / (1024 * 1024)
+                return None, ct, fn, dur_hint, att_id, f"`{fn}` exceeds the {mb_limit:.0f}MB limit."
+            return bytes(data), ct, fn, dur_hint, att_id, None
+    except Exception as exc:
+        print(f"Error reading media attachment {fn}: {exc}")
+
+    url = getattr(attachment, "url", None) or getattr(attachment, "proxy_url", None)
+    if isinstance(url, str) and url.startswith(("http://", "https://")):
+        data, fetched_ct, err = await _fetch_media_bytes_from_url(url, max_size=max_size)
+        return data, (ct or fetched_ct), fn, dur_hint, att_id, err
+    return None, ct, fn, dur_hint, att_id, f"Could not read attachment `{fn}`."
+
+
 async def _extract_images_from_source(
     attachments: Optional[List[Any]],
     embeds: Optional[List[Any]],
     content: Optional[str],
     seen_urls: set,
     current_images: List[Dict[str, Any]],
-    max_images: int = MAX_IMAGES
+    max_images: int = MAX_IMAGES,
+    skip_youtube_thumbnails: bool = False,
 ) -> None:
     """Helper to extract images from attachments, embeds, and content URLs into current_images."""
     # 1. Attachments
@@ -458,6 +615,10 @@ async def _extract_images_from_source(
     # 2. Embeds
     if len(current_images) < max_images and isinstance(embeds, (list, tuple)) and embeds:
         for embed in embeds:
+            if skip_youtube_thumbnails:
+                emb_url = _clean_str(_get_attr_or_key(embed, "url"))
+                if emb_url and is_youtube_url(emb_url):
+                    continue
             urls_to_try: List[str] = []
             for key in ("image", "thumbnail", "video"):
                 media_obj = _get_attr_or_key(embed, key)
@@ -466,9 +627,11 @@ async def _extract_images_from_source(
                 proxy_url = _get_attr_or_key(media_obj, "proxy_url")
                 direct_url = _get_attr_or_key(media_obj, "url")
                 if isinstance(proxy_url, str) and proxy_url:
-                    urls_to_try.append(proxy_url)
+                    if not (skip_youtube_thumbnails and _is_youtube_thumbnail_url(proxy_url)):
+                        urls_to_try.append(proxy_url)
                 if isinstance(direct_url, str) and direct_url and direct_url != proxy_url:
-                    urls_to_try.append(direct_url)
+                    if not (skip_youtube_thumbnails and _is_youtube_thumbnail_url(direct_url)):
+                        urls_to_try.append(direct_url)
 
             for u in urls_to_try:
                 if not u or u in seen_urls:
@@ -488,6 +651,8 @@ async def _extract_images_from_source(
             clean_u = re.sub(r'[.,;:!?)]+$', '', raw_u)
             if not clean_u or clean_u in seen_urls:
                 continue
+            if skip_youtube_thumbnails and (is_youtube_url(clean_u) or _is_youtube_thumbnail_url(clean_u)):
+                continue
             seen_urls.add(clean_u)
             img = await _fetch_image_from_url(clean_u)
             if img:
@@ -500,6 +665,7 @@ async def _extract_images_from_source(
 async def _extract_images_from_message(
     msg: discord.Message,
     extra_embeds: Optional[List[Any]] = None,
+    skip_youtube_thumbnails: bool = False,
 ) -> List[Dict[str, Any]]:
     """Extracts images from message attachments, embeds, direct media URLs, and forwarded message snapshots."""
     images: List[Dict[str, Any]] = []
@@ -516,6 +682,7 @@ async def _extract_images_from_message(
         seen_urls=seen_urls,
         current_images=images,
         max_images=MAX_IMAGES,
+        skip_youtube_thumbnails=skip_youtube_thumbnails,
     )
 
     # 2. Extract from forwarded message snapshots (Discord Message Forwarding)
@@ -531,6 +698,7 @@ async def _extract_images_from_message(
                 seen_urls=seen_urls,
                 current_images=images,
                 max_images=MAX_IMAGES,
+                skip_youtube_thumbnails=skip_youtube_thumbnails,
             )
 
     return images
@@ -543,9 +711,23 @@ def _inspect_source_media(
 ) -> Dict[str, Any]:
     """Inspects attachments, embeds, and content URLs without downloading any media."""
     image_attachments: List[str] = []
+    audio_attachments: List[str] = []
+    video_attachments: List[str] = []
+    youtube_urls: List[str] = []
+    video_urls: List[str] = []
+    audio_urls: List[str] = []
     embed_descriptions: List[str] = []
     urls: List[str] = []
+    video_keys: List[str] = []
+    audio_keys: List[str] = []
     seen_urls: Set[str] = set()
+    seen_yt_ids: Set[str] = set()
+    seen_vid_urls: Set[str] = set()
+    seen_aud_urls: Set[str] = set()
+
+    def _add_unique_key(target: List[str], key: str) -> None:
+        if key and key not in target:
+            target.append(key)
 
     if isinstance(attachments, (list, tuple)):
         for att in attachments:
@@ -553,22 +735,63 @@ def _inspect_source_media(
                 ct = att.get("content_type") or ""
                 fn = att.get("filename") or ""
                 size = att.get("size") or 0
+                att_id = att.get("id")
+                att_dur = att.get("duration")
             else:
                 ct = getattr(att, "content_type", "")
                 fn = getattr(att, "filename", "")
                 size = getattr(att, "size", 0)
+                att_id = getattr(att, "id", None)
+                att_dur = getattr(att, "duration", None)
             ct = ct if isinstance(ct, str) else ""
             fn = fn if isinstance(fn, str) else ""
-            is_img = ct.startswith("image/") or fn.lower().endswith(SUPPORTED_IMAGE_EXTENSIONS)
-            size_ok = not isinstance(size, (int, float)) or size <= MAX_IMAGE_SIZE
-            if is_img and size_ok:
+            valid_id = att_id if isinstance(att_id, (int, str)) else None
+            valid_size = size if isinstance(size, (int, float)) and not isinstance(size, bool) else None
+            dur_suffix = (
+                f", {format_duration(float(att_dur))}"
+                if isinstance(att_dur, (int, float)) and not isinstance(att_dur, bool) and att_dur > 0
+                else ""
+            )
+
+            is_img = ct.lower().startswith("image/") or fn.lower().endswith(SUPPORTED_IMAGE_EXTENSIONS)
+            if is_img and (valid_size is None or valid_size <= MAX_IMAGE_SIZE):
                 label = fn or "image"
                 if ct:
                     label = f"{label} ({ct})"
                 image_attachments.append(label)
+                continue
+
+            if is_video_attachment(att):
+                label = fn or "video"
+                ct_info = ct or infer_video_mime("", fn)
+                video_attachments.append(f"{label} ({ct_info}{dur_suffix})")
+                _add_unique_key(
+                    video_keys,
+                    build_media_dedup_key("video", attachment_id=valid_id, filename=fn, size=int(valid_size) if valid_size is not None else None),
+                )
+                continue
+
+            if is_audio_attachment(att):
+                label = fn or "audio"
+                ct_info = ct or infer_audio_mime("", fn)
+                audio_attachments.append(f"{label} ({ct_info}{dur_suffix})")
+                _add_unique_key(
+                    audio_keys,
+                    build_media_dedup_key("audio", attachment_id=valid_id, filename=fn, size=int(valid_size) if valid_size is not None else None),
+                )
 
     if isinstance(embeds, (list, tuple)):
         for emb in embeds:
+            emb_type = _clean_str(_get_attr_or_key(emb, "type")).lower()
+            emb_url = _clean_str(_get_attr_or_key(emb, "url"))
+            if emb_url and is_youtube_url(emb_url):
+                yt_id = extract_youtube_video_id(emb_url)
+                canon = canonicalize_youtube_url(emb_url)
+                if yt_id and canon and yt_id not in seen_yt_ids:
+                    seen_yt_ids.add(yt_id)
+                    youtube_urls.append(canon)
+                    _add_unique_key(video_keys, build_media_dedup_key("video", youtube_id=yt_id))
+
             has_media = False
             for key in ("image", "thumbnail", "video"):
                 media_obj = _get_attr_or_key(emb, key)
@@ -589,31 +812,75 @@ def _inspect_source_media(
                 )
                 embed_descriptions.append(label)
 
+            # Recognize direct video embed URLs excluding gifv (Tenor/Giphy) and YouTube (handled above)
+            if emb_type != "gifv":
+                vid_obj = _get_attr_or_key(emb, "video")
+                vid_url = _clean_str(_get_attr_or_key(vid_obj, "url")) if vid_obj is not None else ""
+                if vid_url and not is_youtube_url(vid_url) and is_direct_video_url(vid_url) and vid_url not in seen_vid_urls:
+                    seen_vid_urls.add(vid_url)
+                    video_urls.append(vid_url)
+                    _add_unique_key(video_keys, build_media_dedup_key("video", url=vid_url))
+
     if isinstance(content, str) and content:
         for raw_u in re.findall(r'https?://[^\s<>"\'`]+', content):
             clean_u = re.sub(r'[.,;:!?)]+$', '', raw_u)
-            if clean_u and clean_u not in seen_urls:
-                seen_urls.add(clean_u)
-                urls.append(clean_u)
+            if not clean_u or clean_u in seen_urls:
+                continue
+            seen_urls.add(clean_u)
+            urls.append(clean_u)
+            if is_youtube_url(clean_u):
+                yt_id = extract_youtube_video_id(clean_u)
+                canon = canonicalize_youtube_url(clean_u)
+                if yt_id and canon and yt_id not in seen_yt_ids:
+                    seen_yt_ids.add(yt_id)
+                    youtube_urls.append(canon)
+                    _add_unique_key(video_keys, build_media_dedup_key("video", youtube_id=yt_id))
+            elif is_direct_video_url(clean_u):
+                if clean_u not in seen_vid_urls:
+                    seen_vid_urls.add(clean_u)
+                    video_urls.append(clean_u)
+                    _add_unique_key(video_keys, build_media_dedup_key("video", url=clean_u))
+            elif is_direct_audio_url(clean_u):
+                if clean_u not in seen_aud_urls:
+                    seen_aud_urls.add(clean_u)
+                    audio_urls.append(clean_u)
+                    _add_unique_key(audio_keys, build_media_dedup_key("audio", url=clean_u))
 
     return {
         "image_attachments": image_attachments,
+        "audio_attachments": audio_attachments,
+        "video_attachments": video_attachments,
+        "youtube_urls": youtube_urls,
+        "video_urls": video_urls,
+        "audio_urls": audio_urls,
         "embeds": embed_descriptions,
         "urls": urls,
+        "video_keys": video_keys,
+        "audio_keys": audio_keys,
     }
 
 
 def _inspect_message_media(msg: Any, extra_embeds: Optional[List[Any]] = None) -> Dict[str, Any]:
     """
-    Collects lightweight metadata about potential images/media in a Discord message
+    Collects lightweight metadata about potential images, audio, and video in a Discord message
     (attachments, embeds, URLs, and forwarded snapshots) without network downloads.
     """
     if msg is None:
         return {
             "image_attachments": [],
+            "audio_attachments": [],
+            "video_attachments": [],
+            "youtube_urls": [],
+            "video_urls": [],
+            "audio_urls": [],
             "embeds": [],
             "urls": [],
-            "snapshot_media": {"has_media": False, "attachments": 0, "embeds": 0, "urls": 0},
+            "video_keys": [],
+            "audio_keys": [],
+            "snapshot_media": {"has_media": False, "attachments": 0, "audio": 0, "videos": 0, "embeds": 0, "urls": 0},
+            "has_image_media": False,
+            "has_audio_media": False,
+            "has_video_media": False,
             "has_media": False,
         }
 
@@ -627,33 +894,72 @@ def _inspect_message_media(msg: Any, extra_embeds: Optional[List[Any]] = None) -
     )
 
     snap_att_count = 0
+    snap_aud_count = 0
+    snap_vid_count = 0
     snap_emb_count = 0
     snap_url_count = 0
+    all_video_keys = list(direct["video_keys"])
+    all_audio_keys = list(direct["audio_keys"])
+
     for snapshot in _get_message_snapshots(msg):
         s_cnt, s_att, s_emb = _unpack_snapshot(snapshot)
         snap_info = _inspect_source_media(s_att, s_emb, s_cnt)
         snap_att_count += len(snap_info["image_attachments"])
+        snap_aud_count += len(snap_info["audio_attachments"]) + len(snap_info["audio_urls"])
+        snap_vid_count += len(snap_info["video_attachments"]) + len(snap_info["youtube_urls"]) + len(snap_info["video_urls"])
         snap_emb_count += len(snap_info["embeds"])
         snap_url_count += len(snap_info["urls"])
+        for k in snap_info["video_keys"]:
+            if k not in all_video_keys:
+                all_video_keys.append(k)
+        for k in snap_info["audio_keys"]:
+            if k not in all_audio_keys:
+                all_audio_keys.append(k)
 
-    snap_has_media = (snap_att_count + snap_emb_count + snap_url_count) > 0
-    has_media = bool(
+    snap_has_media = (snap_att_count + snap_aud_count + snap_vid_count + snap_emb_count + snap_url_count) > 0
+    non_media_urls = [
+        u for u in direct["urls"]
+        if u not in direct["video_urls"] and u not in direct["audio_urls"] and not is_youtube_url(u)
+    ]
+    has_image_media = bool(
         direct["image_attachments"]
         or direct["embeds"]
-        or direct["urls"]
-        or snap_has_media
+        or non_media_urls
+        or snap_att_count > 0
+        or snap_emb_count > 0
+        or snap_url_count > 0
     )
+    has_audio_media = bool(direct["audio_attachments"] or direct["audio_urls"] or snap_aud_count > 0)
+    has_video_media = bool(
+        direct["video_attachments"]
+        or direct["youtube_urls"]
+        or direct["video_urls"]
+        or snap_vid_count > 0
+    )
+    has_media = bool(has_image_media or has_audio_media or has_video_media or snap_has_media)
 
     return {
         "image_attachments": direct["image_attachments"],
+        "audio_attachments": direct["audio_attachments"],
+        "video_attachments": direct["video_attachments"],
+        "youtube_urls": direct["youtube_urls"],
+        "video_urls": direct["video_urls"],
+        "audio_urls": direct["audio_urls"],
         "embeds": direct["embeds"],
         "urls": direct["urls"],
+        "video_keys": all_video_keys,
+        "audio_keys": all_audio_keys,
         "snapshot_media": {
             "has_media": snap_has_media,
             "attachments": snap_att_count,
+            "audio": snap_aud_count,
+            "videos": snap_vid_count,
             "embeds": snap_emb_count,
             "urls": snap_url_count,
         },
+        "has_image_media": has_image_media,
+        "has_audio_media": has_audio_media,
+        "has_video_media": has_video_media,
         "has_media": has_media,
     }
 
@@ -831,6 +1137,422 @@ async def should_respond_to_message(bot: Any, message: discord.Message) -> bool:
     return False
 
 
+def _truncate_button_label(text: str, max_len: int = 80) -> str:
+    """Truncates a Discord button label cleanly to stay within Discord's 80-char limit."""
+    clean = str(text or "").strip()
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1] + "…"
+
+
+class VideoFallbackView(_BaseDiscordView):
+    """
+    Interactive Discord button view shown when Agentic Video Mode cannot run on the
+    selected or fallback model. Never degrades silently to static full-video mode.
+    """
+
+    def __init__(
+        self,
+        bot: Any,
+        channel: Any,
+        author_id: int,
+        status_msg: Any,
+        prompt: str,
+        history: List[Dict[str, str]],
+        current_system_prompt: str,
+        current_prompt_name: str,
+        images: Optional[List[Dict[str, Any]]],
+        audio: Optional[List[Dict[str, Any]]],
+        videos: Optional[List[Dict[str, Any]]],
+        routing_decision: Any,
+        fallback_info: Dict[str, Any],
+        pending_gemini_files: Optional[List[str]] = None,
+        timeout: float = 120.0,
+    ):
+        if _BaseDiscordView is not object:
+            try:
+                super().__init__(timeout=timeout)
+            except TypeError:
+                super().__init__()
+                self.timeout = timeout
+        else:
+            self.timeout = timeout
+            self.children: List[Any] = []
+
+        self.bot = bot
+        self.channel = channel
+        self.author_id = author_id
+        self.status_msg = status_msg
+        self.prompt = prompt
+        self.history = history
+        self.current_system_prompt = current_system_prompt
+        self.current_prompt_name = current_prompt_name
+        self.images = images or []
+        self.audio = audio or []
+        self.videos = videos or []
+        self.routing_decision = routing_decision
+        self.fallback_info = dict(fallback_info or {})
+        self.pending_gemini_files: List[str] = list(dict.fromkeys(f for f in (pending_gemini_files or []) if f))
+
+        self.stage: str = str(self.fallback_info.get("stage") or "primary_unsupported")
+        self.primary_model: str = str(self.fallback_info.get("primary_model") or getattr(bot, "gemini_model", ""))
+        self.fallback_model: Optional[str] = self.fallback_info.get("fallback_model")
+        self.fallback_supports_agentic: bool = bool(self.fallback_info.get("fallback_supports_agentic"))
+        self.reason: str = str(self.fallback_info.get("reason") or "unavailable")
+        self._resolved = False
+        self.action_buttons: List[Dict[str, Any]] = []
+
+        if not hasattr(self, "children") or self.children is None:
+            self.children = []
+
+        btn_cls = getattr(_DISCORD_UI, "Button", None) if _DISCORD_UI is not None else None
+        style_enum = getattr(discord, "ButtonStyle", None)
+        primary_style = getattr(style_enum, "primary", "primary")
+        secondary_style = getattr(style_enum, "secondary", "secondary")
+        danger_style = getattr(style_enum, "danger", "danger")
+
+        def _add_button(label: str, custom_id: str, style: Any, callback: Any) -> None:
+            truncated = _truncate_button_label(label)
+            self.action_buttons.append({
+                "label": truncated,
+                "custom_id": custom_id,
+                "style": style,
+                "callback": callback,
+            })
+            if btn_cls is None:
+                return
+            try:
+                btn = btn_cls(label=truncated, style=style, custom_id=custom_id)
+                btn.callback = callback
+                add_item_fn = getattr(self, "add_item", None)
+                if callable(add_item_fn):
+                    add_item_fn(btn)
+                else:
+                    self.children.append(btn)
+            except Exception as exc:
+                print(f"Warning: Could not attach Discord button '{truncated}': {exc}")
+
+        if self.stage == "fallback_unsupported":
+            fb_label = self.fallback_model or "fallback"
+            _add_button(f"📝 Transcript Only ({fb_label})", "video_fb_transcript_only", primary_style, self.handle_transcript_only)
+            _add_button(f"🎧 Audio Only ({fb_label})", "video_fb_audio_only", secondary_style, self.handle_audio_only)
+            _add_button(f"🔄 Retry on {self.primary_model}", "video_fb_retry_primary", secondary_style, self.handle_retry_primary)
+            _add_button("❌ Cancel", "video_fb_cancel", danger_style, self.handle_cancel)
+        else:
+            _add_button(f"📝 Transcript Only ({self.primary_model})", "video_fb_transcript_only", primary_style, self.handle_transcript_only)
+            _add_button(f"🎧 Audio Only ({self.primary_model})", "video_fb_audio_only", secondary_style, self.handle_audio_only)
+            if (
+                self.fallback_supports_agentic
+                and self.fallback_model
+                and self.fallback_model.strip().lower() != self.primary_model.strip().lower()
+            ):
+                _add_button(
+                    f"🎬 Agentic on {self.fallback_model}",
+                    "video_fb_agentic_fallback",
+                    secondary_style,
+                    self.handle_agentic_fallback,
+                )
+            _add_button("❌ Cancel", "video_fb_cancel", danger_style, self.handle_cancel)
+
+    def _disable_all_buttons(self) -> None:
+        for child in getattr(self, "children", None) or []:
+            try:
+                child.disabled = True
+            except Exception:
+                pass
+        for desc in self.action_buttons:
+            desc["disabled"] = True
+
+    async def _edit_status(self, content: str, view: Any = None) -> None:
+        if not self.status_msg:
+            return
+        try:
+            await self.status_msg.edit(content=content, view=view)
+        except TypeError:
+            await self.status_msg.edit(content=content)
+        except Exception as exc:
+            print(f"Error editing video fallback status message: {exc}")
+
+    async def _send_ephemeral(self, interaction: Any, content: str) -> None:
+        resp = getattr(interaction, "response", None)
+        if resp is not None:
+            is_done_fn = getattr(resp, "is_done", None)
+            already_done = bool(is_done_fn()) if callable(is_done_fn) else False
+            if not already_done:
+                send_fn = getattr(resp, "send_message", None)
+                if callable(send_fn):
+                    try:
+                        await send_fn(content, ephemeral=True)
+                        return
+                    except Exception:
+                        pass
+        followup = getattr(interaction, "followup", None)
+        if followup is not None:
+            send_fn = getattr(followup, "send", None)
+            if callable(send_fn):
+                try:
+                    await send_fn(content, ephemeral=True)
+                except Exception:
+                    pass
+
+    async def _defer_interaction(self, interaction: Any) -> None:
+        resp = getattr(interaction, "response", None)
+        if resp is None:
+            return
+        is_done_fn = getattr(resp, "is_done", None)
+        if callable(is_done_fn) and is_done_fn():
+            return
+        defer_fn = getattr(resp, "defer", None)
+        if callable(defer_fn):
+            try:
+                await defer_fn()
+            except Exception:
+                pass
+
+    def _is_authorized(self, interaction: Any) -> bool:
+        user = getattr(interaction, "user", None)
+        if user is None:
+            return False
+        if getattr(user, "id", None) == self.author_id:
+            return True
+        perms = getattr(user, "guild_permissions", None)
+        return getattr(perms, "administrator", False) is True
+
+    async def _claim_interaction(self, interaction: Any, check_active_media: bool = False) -> bool:
+        if not self._is_authorized(interaction):
+            await self._send_ephemeral(
+                interaction,
+                "❌ Only the user who sent this request (or a server Administrator) can choose an option.",
+            )
+            return False
+        if self._resolved:
+            await self._send_ephemeral(interaction, "ℹ️ This video option has already been handled or timed out.")
+            return False
+        if check_active_media:
+            if hasattr(self.bot, "get_budget_status"):
+                budget = self.bot.get_budget_status()
+                if budget.get("is_exceeded"):
+                    await self._send_ephemeral(
+                        interaction,
+                        "💸 **API Budget Reached**: Daily or monthly spend limit has been reached. Video processing is paused until the budget resets.",
+                    )
+                    return False
+            if self.author_id in self.bot._active_media_users:
+                await self._send_ephemeral(
+                    interaction,
+                    "⏳ You already have an active audio/video request in progress. Please wait for it to finish.",
+                )
+                return False
+            if len(self.bot._active_media_users) >= MAX_GLOBAL_CONCURRENT_MEDIA:
+                await self._send_ephemeral(
+                    interaction,
+                    f"⏳ The bot is already processing the maximum of **{MAX_GLOBAL_CONCURRENT_MEDIA}** concurrent media requests. Please try again shortly.",
+                )
+                return False
+        self._resolved = True
+        self._disable_all_buttons()
+        await self._defer_interaction(interaction)
+        return True
+
+    async def _run_followup_action(
+        self,
+        interaction: Any,
+        target_model: str,
+        target_fallback: Optional[str],
+        video_mode: str,
+        allow_fallback: bool,
+        status_text: str,
+        mark_fallback: bool = False,
+        fallback_reason_override: Optional[str] = None,
+    ) -> None:
+        if not await self._claim_interaction(interaction, check_active_media=True):
+            return
+
+        self.bot._active_media_users.add(self.author_id)
+        all_pending_files = list(self.pending_gemini_files)
+        handed_off_to_new_view = False
+        try:
+            await self._edit_status(status_text, view=None)
+
+            async def _update_status(text: str) -> None:
+                await self._edit_status(text, view=None)
+
+            resp_metadata: Dict[str, Any] = {}
+            llm_response = await get_llm_response(
+                self.prompt,
+                self.current_system_prompt,
+                thinking_enabled=self.bot.thinking_enabled,
+                history=self.history,
+                grounding=self.bot.grounding_mode,
+                status_callback=_update_status,
+                provider="GEMINI",
+                model=target_model,
+                images=self.images if self.images else None,
+                audio=self.audio if self.audio else None,
+                videos=self.videos if self.videos else None,
+                video_mode=video_mode,
+                allow_fallback=allow_fallback,
+                metadata=resp_metadata,
+                temperature=self.bot.temperature,
+                fallback_model=target_fallback,
+                timeout=self.bot.gemini_timeout,
+                fallback_timeout=self.bot.gemini_fallback_timeout,
+                routing_decision=self.routing_decision,
+            )
+
+            for fn in resp_metadata.get("pending_gemini_files") or []:
+                if fn and fn not in all_pending_files:
+                    all_pending_files.append(fn)
+
+            if resp_metadata.get("agentic_fallback_required"):
+                new_view = VideoFallbackView(
+                    bot=self.bot,
+                    channel=self.channel,
+                    author_id=self.author_id,
+                    status_msg=self.status_msg,
+                    prompt=self.prompt,
+                    history=self.history,
+                    current_system_prompt=self.current_system_prompt,
+                    current_prompt_name=self.current_prompt_name,
+                    images=self.images,
+                    audio=self.audio,
+                    videos=self.videos,
+                    routing_decision=self.routing_decision,
+                    fallback_info=resp_metadata["agentic_fallback_required"],
+                    pending_gemini_files=all_pending_files,
+                    timeout=self.timeout or 120.0,
+                )
+                handed_off_to_new_view = True
+                await self._edit_status(llm_response or "⚠️ Agentic Video Mode unavailable.", view=new_view)
+                return
+
+            if mark_fallback:
+                resp_metadata["fallback_used"] = True
+                resp_metadata["primary_model"] = self.primary_model
+                resp_metadata["fallback_model"] = target_model
+                resp_metadata["model"] = target_model
+                resp_metadata["fallback_reason"] = fallback_reason_override or self.reason
+                api_calls = resp_metadata.get("api_calls")
+                if isinstance(api_calls, list) and api_calls and isinstance(api_calls[-1], dict):
+                    api_calls[-1]["fallback_used"] = True
+
+            await self.bot._finalize_and_deliver_response(
+                channel=self.channel,
+                author_id=self.author_id,
+                status_msg=self.status_msg,
+                prompt=self.prompt,
+                llm_response=llm_response,
+                resp_metadata=resp_metadata,
+                routing_decision=self.routing_decision,
+                current_system_prompt=self.current_system_prompt,
+                current_prompt_name=self.current_prompt_name,
+                images=self.images,
+                audio=self.audio,
+                videos=self.videos,
+            )
+        except Exception as exc:
+            print(f"Error in VideoFallbackView action: {exc}")
+            await self._edit_status(f"⚠️ An unexpected error occurred: {exc}", view=None)
+        finally:
+            self.bot._active_media_users.discard(self.author_id)
+            if not handed_off_to_new_view and all_pending_files:
+                await self.bot._cleanup_gemini_files(all_pending_files)
+
+    async def handle_transcript_only(self, interaction: Any) -> None:
+        if self.stage == "fallback_unsupported" and self.fallback_model:
+            await self._run_followup_action(
+                interaction=interaction,
+                target_model=self.fallback_model,
+                target_fallback=None,
+                video_mode=VIDEO_MODE_TRANSCRIPT_ONLY,
+                allow_fallback=False,
+                status_text=f"📝 **Processing video transcript only** using `{self.fallback_model}`...",
+                mark_fallback=True,
+                fallback_reason_override=f"{self.reason}; transcript-only",
+            )
+        else:
+            await self._run_followup_action(
+                interaction=interaction,
+                target_model=self.primary_model,
+                target_fallback=self.fallback_model,
+                video_mode=VIDEO_MODE_TRANSCRIPT_ONLY,
+                allow_fallback=True,
+                status_text=f"📝 **Processing video transcript only** using `{self.primary_model}`...",
+                mark_fallback=False,
+            )
+
+    async def handle_audio_only(self, interaction: Any) -> None:
+        if self.stage == "fallback_unsupported" and self.fallback_model:
+            await self._run_followup_action(
+                interaction=interaction,
+                target_model=self.fallback_model,
+                target_fallback=None,
+                video_mode=VIDEO_MODE_AUDIO_ONLY,
+                allow_fallback=False,
+                status_text=f"🎧 **Processing video audio only** using `{self.fallback_model}`...",
+                mark_fallback=True,
+                fallback_reason_override=f"{self.reason}; audio-only",
+            )
+        else:
+            await self._run_followup_action(
+                interaction=interaction,
+                target_model=self.primary_model,
+                target_fallback=self.fallback_model,
+                video_mode=VIDEO_MODE_AUDIO_ONLY,
+                allow_fallback=True,
+                status_text=f"🎧 **Processing video audio only** using `{self.primary_model}`...",
+                mark_fallback=False,
+            )
+
+    async def handle_retry_primary(self, interaction: Any) -> None:
+        await self._run_followup_action(
+            interaction=interaction,
+            target_model=self.primary_model,
+            target_fallback=self.fallback_model,
+            video_mode=VIDEO_MODE_AGENTIC,
+            allow_fallback=True,
+            status_text=f"🔄 **Retrying video in Agentic Mode** on `{self.primary_model}`...",
+            mark_fallback=False,
+        )
+
+    async def handle_agentic_fallback(self, interaction: Any) -> None:
+        if not self.fallback_model:
+            await self._send_ephemeral(interaction, "❌ No fallback model is configured.")
+            return
+        await self._run_followup_action(
+            interaction=interaction,
+            target_model=self.fallback_model,
+            target_fallback=None,
+            video_mode=VIDEO_MODE_AGENTIC,
+            allow_fallback=False,
+            status_text=f"🎬 **Processing video in Agentic Mode** on `{self.fallback_model}`...",
+            mark_fallback=True,
+            fallback_reason_override=self.reason,
+        )
+
+    async def handle_cancel(self, interaction: Any) -> None:
+        if not await self._claim_interaction(interaction):
+            return
+        try:
+            if self.pending_gemini_files:
+                await self.bot._cleanup_gemini_files(self.pending_gemini_files)
+            await self._edit_status("❌ Video processing canceled. No video quota was used.", view=None)
+        except Exception as exc:
+            print(f"Error canceling VideoFallbackView: {exc}")
+
+    async def on_timeout(self) -> None:
+        if self._resolved:
+            return
+        self._resolved = True
+        self._disable_all_buttons()
+        if self.pending_gemini_files:
+            await self.bot._cleanup_gemini_files(self.pending_gemini_files)
+        await self._edit_status(
+            "⏱️ Video processing option timed out. No video quota was used.",
+            view=None,
+        )
+
+
 class LLMBot(commands.Bot):
     """
     A Discord bot that uses slash commands to interact with a configured LLM.
@@ -906,6 +1628,89 @@ class LLMBot(commands.Bot):
         self.image_usage_file = "image_usage.json"
         self._active_image_gen_users: Set[int] = set()
         self._image_usage: Dict[str, Dict[str, int]] = self.load_image_usage()
+        self.video_processing_mode = normalize_video_mode(
+            self.settings.get("video_processing_mode", os.getenv("VIDEO_PROCESSING_MODE", VIDEO_MODE_AGENTIC))
+        )
+        try:
+            self.video_local_max_duration = max(
+                10, int(self.settings.get("video_local_max_duration", os.getenv("VIDEO_LOCAL_MAX_DURATION", DEFAULT_LOCAL_VIDEO_MAX_DURATION)))
+            )
+        except (TypeError, ValueError):
+            self.video_local_max_duration = DEFAULT_LOCAL_VIDEO_MAX_DURATION
+        try:
+            self.video_external_max_duration = max(
+                10, int(self.settings.get("video_external_max_duration", os.getenv("VIDEO_EXTERNAL_MAX_DURATION", DEFAULT_EXTERNAL_VIDEO_MAX_DURATION)))
+            )
+        except (TypeError, ValueError):
+            self.video_external_max_duration = DEFAULT_EXTERNAL_VIDEO_MAX_DURATION
+        try:
+            self.audio_max_duration = max(
+                10, int(self.settings.get("audio_max_duration", os.getenv("AUDIO_MAX_DURATION", DEFAULT_AUDIO_MAX_DURATION)))
+            )
+        except (TypeError, ValueError):
+            self.audio_max_duration = DEFAULT_AUDIO_MAX_DURATION
+        try:
+            self.video_daily_limit = max(
+                0, int(self.settings.get("video_daily_limit", os.getenv("VIDEO_DAILY_LIMIT", DEFAULT_VIDEO_DAILY_LIMIT)))
+            )
+        except (TypeError, ValueError):
+            self.video_daily_limit = DEFAULT_VIDEO_DAILY_LIMIT
+        try:
+            self.audio_daily_limit = max(
+                0, int(self.settings.get("audio_daily_limit", os.getenv("AUDIO_DAILY_LIMIT", DEFAULT_AUDIO_DAILY_LIMIT)))
+            )
+        except (TypeError, ValueError):
+            self.audio_daily_limit = DEFAULT_AUDIO_DAILY_LIMIT
+        self.media_usage_file = "media_usage.json"
+        self._active_media_users: Set[int] = set()
+        self._media_usage: Dict[str, Dict[str, Dict[str, int]]] = self.load_media_usage()
+        self._processed_media_history: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        raw_vid_model = self.settings.get("gemini_video_model", os.getenv("GEMINI_VIDEO_MODEL"))
+        if isinstance(raw_vid_model, str) and raw_vid_model.strip().lower() not in ("", "none", "null", "default", "auto"):
+            self.gemini_video_model: Optional[str] = raw_vid_model.strip()
+        else:
+            self.gemini_video_model = None
+        raw_vid_role_id = self.settings.get("video_role_id")
+        try:
+            self.video_role_id: Optional[int] = (
+                int(raw_vid_role_id) if raw_vid_role_id is not None and str(raw_vid_role_id).strip() != "" else None
+            )
+        except (TypeError, ValueError):
+            self.video_role_id = None
+        raw_vid_role_name = self.settings.get("video_role_name")
+        self.video_role_name: Optional[str] = (
+            str(raw_vid_role_name).strip() if raw_vid_role_name and str(raw_vid_role_name).strip() else None
+        )
+        try:
+            self.video_cooldown_seconds = max(
+                0,
+                min(
+                    3600,
+                    int(self.settings.get("video_cooldown_seconds", os.getenv("VIDEO_COOLDOWN_SECONDS", DEFAULT_VIDEO_COOLDOWN_SECONDS))),
+                ),
+            )
+        except (TypeError, ValueError):
+            self.video_cooldown_seconds = DEFAULT_VIDEO_COOLDOWN_SECONDS
+        try:
+            self.daily_budget_usd = max(
+                0.0,
+                float(self.settings.get("daily_budget_usd", os.getenv("DAILY_BUDGET_USD", 0.0))),
+            )
+        except (TypeError, ValueError):
+            self.daily_budget_usd = 0.0
+        try:
+            self.monthly_budget_usd = max(
+                0.0,
+                float(self.settings.get("monthly_budget_usd", os.getenv("MONTHLY_BUDGET_USD", 0.0))),
+            )
+        except (TypeError, ValueError):
+            self.monthly_budget_usd = 0.0
+        self.media_cache_file = "media_cache.json"
+        self.media_cache_ttl = DEFAULT_MEDIA_CACHE_TTL_SECONDS
+        self._media_cache: Dict[str, Dict[str, Any]] = self.load_media_cache()
+        self.spend_usage_file = "spend_usage.json"
+        self._spend_usage: Dict[str, Dict[str, float]] = self.load_spend_usage()
+        self._last_media_request_ts: Dict[int, float] = {}
         self.gemini_timeout = float(self.settings.get("gemini_timeout", self.settings.get("timeout", os.getenv("GEMINI_TIMEOUT", 5.0))))
         self.gemini_fallback_timeout = float(self.settings.get("gemini_fallback_timeout", self.settings.get("fallback_timeout", os.getenv("GEMINI_FALLBACK_TIMEOUT", 30.0))))
         self.run_in_background = self.settings.get("run_in_background", os.getenv("RUN_IN_BACKGROUND", "false").lower() == "true")
@@ -1328,6 +2133,18 @@ class LLMBot(commands.Bot):
             "image_gen_role_name": self.image_gen_role_name,
             "image_gen_daily_limit": self.image_gen_daily_limit,
             "image_gen_thinking_level": self.image_gen_thinking_level,
+            "video_processing_mode": self.video_processing_mode,
+            "video_local_max_duration": self.video_local_max_duration,
+            "video_external_max_duration": self.video_external_max_duration,
+            "audio_max_duration": self.audio_max_duration,
+            "video_daily_limit": self.video_daily_limit,
+            "audio_daily_limit": self.audio_daily_limit,
+            "gemini_video_model": self.gemini_video_model,
+            "video_role_id": self.video_role_id,
+            "video_role_name": self.video_role_name,
+            "video_cooldown_seconds": self.video_cooldown_seconds,
+            "daily_budget_usd": self.daily_budget_usd,
+            "monthly_budget_usd": self.monthly_budget_usd,
             "gemini_timeout": self.gemini_timeout,
             "gemini_fallback_timeout": self.gemini_fallback_timeout,
             "enable_members_intent": self.enable_members_intent,
@@ -1393,6 +2210,1034 @@ class LLMBot(commands.Bot):
         day_map[uid] = int(day_map.get(uid, 0)) + 1
         self.save_image_usage()
         return day_map[uid]
+
+    def load_media_usage(self) -> Dict[str, Dict[str, Dict[str, int]]]:
+        """Loads persisted daily per-user audio/video processing counts from disk."""
+        try:
+            with open(self.media_usage_file, "r") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    cleaned: Dict[str, Dict[str, Dict[str, int]]] = {}
+                    for day_key, users in data.items():
+                        if isinstance(day_key, str) and isinstance(users, dict):
+                            cleaned[day_key] = {}
+                            for uid, counts in users.items():
+                                if isinstance(counts, dict):
+                                    entry: Dict[str, int] = {}
+                                    for kind in ("video", "audio"):
+                                        try:
+                                            entry[kind] = max(0, int(counts.get(kind, 0)))
+                                        except (TypeError, ValueError):
+                                            entry[kind] = 0
+                                    cleaned[day_key][str(uid)] = entry
+                    return cleaned
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            print(f"Error loading media usage file '{self.media_usage_file}': {e}")
+        return {}
+
+    def save_media_usage(self) -> None:
+        """Prunes stale days and persists current daily per-user audio/video counts."""
+        today = self._get_today_date_str()
+        pruned = {today: self._media_usage.get(today, {})}
+        self._media_usage = pruned
+        try:
+            with open(self.media_usage_file, "w") as f:
+                json.dump(pruned, f, indent=4)
+        except Exception as e:
+            print(f"Error saving media usage file '{self.media_usage_file}': {e}")
+
+    def get_user_daily_media_usage(self, user_id: int, kind: str) -> int:
+        """Returns how many 'video' or 'audio' items the user has successfully processed today."""
+        if kind not in ("video", "audio"):
+            return 0
+        today = self._get_today_date_str()
+        day_map = self._media_usage.get(today, {})
+        entry = day_map.get(str(user_id), {})
+        if isinstance(entry, dict):
+            return int(entry.get(kind, 0))
+        return 0
+
+    def record_user_media_usage(self, user_id: int, kind: str, count: int = 1) -> int:
+        """Increments and persists daily 'video' or 'audio' usage. Call ONLY after successful delivery."""
+        if kind not in ("video", "audio") or count <= 0:
+            return self.get_user_daily_media_usage(user_id, kind)
+        today = self._get_today_date_str()
+        day_map = self._media_usage.setdefault(today, {})
+        uid = str(user_id)
+        entry = day_map.setdefault(uid, {"video": 0, "audio": 0})
+        entry[kind] = int(entry.get(kind, 0)) + int(count)
+        self.save_media_usage()
+        return entry[kind]
+
+    def record_processed_media(
+        self,
+        channel_id: int,
+        items: List[Dict[str, Any]],
+        kind: str,
+        mode: Optional[str] = None,
+    ) -> None:
+        """Tracks recently processed media keys per channel to prevent conversation-train re-processing."""
+        if not items:
+            return
+        ch_map = self._processed_media_history.setdefault(channel_id, {})
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            key = item.get("dedup_key")
+            if not key or not isinstance(key, str):
+                continue
+            if key in ch_map:
+                ch_map.pop(key, None)
+            ch_map[key] = {
+                "kind": kind,
+                "label": item.get("label") or item.get("title") or item.get("filename") or item.get("uri") or kind,
+                "mode": mode if kind == "video" else None,
+                "duration_seconds": item.get("duration_seconds"),
+            }
+        while len(ch_map) > MAX_PROCESSED_MEDIA_PER_CHANNEL:
+            oldest_key = next(iter(ch_map))
+            ch_map.pop(oldest_key, None)
+
+    def find_already_processed_media(self, channel_id: int, keys: List[str]) -> List[Dict[str, Any]]:
+        """Returns metadata for any candidate dedup keys already processed in the given channel."""
+        if not keys:
+            return []
+        ch_map = self._processed_media_history.get(channel_id)
+        if not ch_map:
+            return []
+        found: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for key in keys:
+            if key and key not in seen and key in ch_map:
+                seen.add(key)
+                found.append(dict(ch_map[key], dedup_key=key))
+        return found
+
+    def get_effective_media_model(self) -> str:
+        """Returns the dedicated video/audio model if configured, else the active gemini_model."""
+        if isinstance(self.gemini_video_model, str) and self.gemini_video_model.strip():
+            return self.gemini_video_model.strip()
+        return self.gemini_model
+
+    def can_user_process_media(self, user: Any, guild: Any) -> Tuple[bool, Optional[str]]:
+        """
+        Checks whether a user is allowed to process audio or video.
+        Open to Everyone by default (video_role_id is None). When a role is configured,
+        requires that role or server Administrator privileges.
+        """
+        if self.video_role_id is None:
+            return True, None
+        perms = getattr(user, "guild_permissions", None)
+        if perms and getattr(perms, "administrator", False) is True:
+            return True, None
+        if guild is None:
+            return (
+                False,
+                "🚫 Audio and video processing is currently restricted to a server role or Administrator permissions.",
+            )
+        user_roles = getattr(user, "roles", None) or []
+        if any(getattr(r, "id", None) == self.video_role_id for r in user_roles):
+            return True, None
+        role_obj = guild.get_role(self.video_role_id) if hasattr(guild, "get_role") else None
+        role_label = (
+            f"@{role_obj.name}"
+            if role_obj is not None and getattr(role_obj, "name", None)
+            else (f"@{self.video_role_name}" if self.video_role_name else f"Role ID {self.video_role_id}")
+        )
+        return (
+            False,
+            f"🚫 You don't have permission to process audio or video. You need the **{role_label}** role or server Administrator permissions.",
+        )
+
+    def _get_video_role_display(self, guild: Any = None) -> str:
+        """Returns a human-readable summary of the allowed video/audio role."""
+        if self.video_role_id is None:
+            return "Everyone"
+        if guild is not None and hasattr(guild, "get_role"):
+            role_obj = guild.get_role(self.video_role_id)
+            if role_obj is not None and getattr(role_obj, "name", None):
+                return f"@{role_obj.name} (or Admin)"
+        if self.video_role_name:
+            return f"@{self.video_role_name} (or Admin)"
+        return f"Role `{self.video_role_id}` (or Admin)"
+
+    def get_user_media_cooldown_remaining(self, user: Any) -> int:
+        """Returns remaining per-user media cooldown in whole seconds (Admins bypass)."""
+        if self.video_cooldown_seconds <= 0:
+            return 0
+        perms = getattr(user, "guild_permissions", None)
+        if perms and getattr(perms, "administrator", False) is True:
+            return 0
+        user_id = getattr(user, "id", None)
+        if user_id is None:
+            return 0
+        last_ts = self._last_media_request_ts.get(user_id)
+        if last_ts is None:
+            return 0
+        elapsed = time.monotonic() - last_ts
+        remaining = self.video_cooldown_seconds - elapsed
+        if remaining <= 0:
+            return 0
+        return max(1, int(remaining + 0.999))
+
+    def record_user_media_cooldown(self, user_id: int) -> None:
+        """Records the completion time of a successful media request for cooldown tracking."""
+        self._last_media_request_ts[user_id] = time.monotonic()
+
+    def load_media_cache(self) -> Dict[str, Dict[str, Any]]:
+        """Loads non-expired cross-user/channel media summaries from disk."""
+        now = time.time()
+        try:
+            with open(self.media_cache_file, "r") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                cleaned: Dict[str, Dict[str, Any]] = {}
+                for key, entry in data.items():
+                    if not isinstance(key, str) or not isinstance(entry, dict):
+                        continue
+                    ts = entry.get("cached_at")
+                    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+                        continue
+                    if self.media_cache_ttl > 0 and (now - float(ts)) > self.media_cache_ttl:
+                        continue
+                    summary = entry.get("summary")
+                    if not isinstance(summary, str) or not summary.strip():
+                        continue
+                    cleaned[key] = entry
+                while len(cleaned) > MAX_MEDIA_CACHE_ENTRIES:
+                    oldest_key = next(iter(cleaned))
+                    cleaned.pop(oldest_key, None)
+                return cleaned
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            print(f"Error loading media cache file '{self.media_cache_file}': {e}")
+        return {}
+
+    def save_media_cache(self) -> None:
+        """Prunes expired entries, caps size, and saves the media summary cache to disk."""
+        now = time.time()
+        pruned: Dict[str, Dict[str, Any]] = {}
+        for key, entry in self._media_cache.items():
+            if not isinstance(entry, dict):
+                continue
+            ts = entry.get("cached_at")
+            if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+                continue
+            if self.media_cache_ttl > 0 and (now - float(ts)) > self.media_cache_ttl:
+                continue
+            pruned[key] = entry
+        while len(pruned) > MAX_MEDIA_CACHE_ENTRIES:
+            oldest_key = next(iter(pruned))
+            pruned.pop(oldest_key, None)
+        self._media_cache = pruned
+        try:
+            with open(self.media_cache_file, "w") as f:
+                json.dump(pruned, f, indent=2)
+        except Exception as e:
+            print(f"Error saving media cache file '{self.media_cache_file}': {e}")
+
+    def get_cached_media_entries(self, keys: List[str]) -> List[Dict[str, Any]]:
+        """Returns non-expired cached summary dicts matching the given dedup keys."""
+        if not keys or not self._media_cache:
+            return []
+        now = time.time()
+        found: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for key in keys:
+            if not key or key in seen:
+                continue
+            entry = self._media_cache.get(key)
+            if not isinstance(entry, dict):
+                continue
+            ts = entry.get("cached_at")
+            if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+                continue
+            if self.media_cache_ttl > 0 and (now - float(ts)) > self.media_cache_ttl:
+                continue
+            seen.add(key)
+            found.append(dict(entry, dedup_key=key))
+        return found
+
+    def cache_media_result(
+        self,
+        items: List[Dict[str, Any]],
+        kind: str,
+        summary_text: str,
+        prompt: str = "",
+        mode: Optional[str] = None,
+    ) -> None:
+        """Caches full-item media analysis summaries by dedup_key (skips clipped windows)."""
+        if not items or not summary_text or not isinstance(summary_text, str):
+            return
+        clean_summary = summary_text.strip()
+        if not clean_summary:
+            return
+        if len(clean_summary) > MAX_CACHED_SUMMARY_CHARS:
+            clean_summary = clean_summary[: MAX_CACHED_SUMMARY_CHARS - 3] + "..."
+        now = time.time()
+        wrote = False
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            # Never poison full-video cache with a partial clipped window
+            if item.get("clip_start_seconds") is not None:
+                continue
+            key = item.get("dedup_key")
+            if not key or not isinstance(key, str):
+                continue
+            if key in self._media_cache:
+                self._media_cache.pop(key, None)
+            self._media_cache[key] = {
+                "kind": kind,
+                "label": item.get("label") or item.get("title") or item.get("filename") or item.get("uri") or kind,
+                "mode": mode if kind == "video" else None,
+                "duration_seconds": item.get("duration_seconds"),
+                "summary": clean_summary,
+                "prompt_snippet": (prompt or "")[:160],
+                "cached_at": now,
+            }
+            wrote = True
+        if wrote:
+            self.save_media_cache()
+
+    def clear_media_cache(self) -> int:
+        """Clears the cross-user/channel media summary cache and returns entries removed."""
+        count = len(self._media_cache)
+        self._media_cache = {}
+        self.save_media_cache()
+        return count
+
+    def _get_current_month_str(self) -> str:
+        """Returns current local month string (YYYY-MM) for monthly USD budget tracking."""
+        return datetime.now().strftime("%Y-%m")
+
+    def load_spend_usage(self) -> Dict[str, Dict[str, float]]:
+        """Loads persisted daily and monthly estimated USD spend totals from disk."""
+        today = self._get_today_date_str()
+        month = self._get_current_month_str()
+        result: Dict[str, Dict[str, float]] = {"daily": {}, "monthly": {}}
+        try:
+            with open(self.spend_usage_file, "r") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                daily = data.get("daily")
+                if isinstance(daily, dict) and today in daily:
+                    try:
+                        result["daily"][today] = max(0.0, float(daily[today]))
+                    except (TypeError, ValueError):
+                        pass
+                monthly = data.get("monthly")
+                if isinstance(monthly, dict) and month in monthly:
+                    try:
+                        result["monthly"][month] = max(0.0, float(monthly[month]))
+                    except (TypeError, ValueError):
+                        pass
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            print(f"Error loading spend usage file '{self.spend_usage_file}': {e}")
+        return result
+
+    def save_spend_usage(self) -> None:
+        """Prunes stale dates and persists today's and this month's estimated USD spend."""
+        today = self._get_today_date_str()
+        month = self._get_current_month_str()
+        pruned = {
+            "daily": {today: float(self._spend_usage.get("daily", {}).get(today, 0.0))},
+            "monthly": {month: float(self._spend_usage.get("monthly", {}).get(month, 0.0))},
+        }
+        self._spend_usage = pruned
+        try:
+            with open(self.spend_usage_file, "w") as f:
+                json.dump(pruned, f, indent=2)
+        except Exception as e:
+            print(f"Error saving spend usage file '{self.spend_usage_file}': {e}")
+
+    def get_spend_totals(self) -> Tuple[float, float]:
+        """Returns (daily_spent_usd, monthly_spent_usd)."""
+        today = self._get_today_date_str()
+        month = self._get_current_month_str()
+        daily_val = float(self._spend_usage.get("daily", {}).get(today, 0.0))
+        monthly_val = float(self._spend_usage.get("monthly", {}).get(month, 0.0))
+        return daily_val, monthly_val
+
+    def record_api_spend(self, cost_usd: float) -> Tuple[float, float]:
+        """Adds positive estimated USD API spend to daily and monthly totals and persists."""
+        if not isinstance(cost_usd, (int, float)) or isinstance(cost_usd, bool) or cost_usd <= 0:
+            return self.get_spend_totals()
+        today = self._get_today_date_str()
+        month = self._get_current_month_str()
+        daily_map = self._spend_usage.setdefault("daily", {})
+        monthly_map = self._spend_usage.setdefault("monthly", {})
+        daily_map[today] = float(daily_map.get(today, 0.0)) + float(cost_usd)
+        monthly_map[month] = float(monthly_map.get(month, 0.0)) + float(cost_usd)
+        self.save_spend_usage()
+        return daily_map[today], monthly_map[month]
+
+    def reset_spend_usage(self, scope: str = "all") -> None:
+        """Resets daily, monthly, or both estimated spend counters and persists."""
+        today = self._get_today_date_str()
+        month = self._get_current_month_str()
+        if scope in ("daily", "all"):
+            self._spend_usage.setdefault("daily", {})[today] = 0.0
+        if scope in ("monthly", "all"):
+            self._spend_usage.setdefault("monthly", {})[month] = 0.0
+        self.save_spend_usage()
+
+    def get_budget_status(self) -> Dict[str, Any]:
+        """Evaluates current daily/monthly spend against configured USD budget caps."""
+        daily_spent, monthly_spent = self.get_spend_totals()
+        daily_limit = float(self.daily_budget_usd or 0.0)
+        monthly_limit = float(self.monthly_budget_usd or 0.0)
+        daily_ratio = (daily_spent / daily_limit) if daily_limit > 0 else 0.0
+        monthly_ratio = (monthly_spent / monthly_limit) if monthly_limit > 0 else 0.0
+        max_ratio = max(daily_ratio, monthly_ratio)
+        return {
+            "daily_spent": daily_spent,
+            "monthly_spent": monthly_spent,
+            "daily_limit": daily_limit,
+            "monthly_limit": monthly_limit,
+            "daily_ratio": daily_ratio,
+            "monthly_ratio": monthly_ratio,
+            "max_ratio": max_ratio,
+            "is_warning": max_ratio >= 0.75,
+            "is_exceeded": max_ratio >= 1.0,
+        }
+
+    async def _cleanup_gemini_files(self, file_names: List[str]) -> None:
+        """Best-effort deletes temporary Gemini Files API uploads."""
+        seen: Set[str] = set()
+        for name in file_names or []:
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            try:
+                await delete_gemini_file(name)
+            except Exception as exc:
+                print(f"Warning: Could not delete Gemini file '{name}': {exc}")
+
+    async def _extract_audio_and_videos(
+        self,
+        message: Any,
+        referenced_message: Any,
+        curr_media_info: Dict[str, Any],
+        ref_media_info: Dict[str, Any],
+        want_audio: bool,
+        want_video: bool,
+        effective_video_mode: str,
+        extra_curr_embeds: Optional[List[Any]] = None,
+        prompt_text: str = "",
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str], Optional[str]]:
+        """
+        Extracts and strictly validates audio and video inputs BEFORE calling Gemini.
+        Zero subprocesses / zero ffmpeg for Raspberry Pi 3 hosts.
+        Enforces file size caps, duration/clipping limits (fail-closed on live/private/unverifiable videos),
+        and item caps. Frees raw bytes immediately after Files API upload.
+        """
+        audio_items: List[Dict[str, Any]] = []
+        video_items: List[Dict[str, Any]] = []
+        temp_gemini_files: List[str] = []
+
+        async def _fail(err_msg: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str], str]:
+            if temp_gemini_files:
+                await self._cleanup_gemini_files(temp_gemini_files)
+            return [], [], [], err_msg
+
+        def _collect_attachments(msg: Any) -> List[Any]:
+            if msg is None:
+                return []
+            atts: List[Any] = []
+            direct = getattr(msg, "attachments", None)
+            if isinstance(direct, (list, tuple)):
+                atts.extend(direct)
+            for snap in _get_message_snapshots(msg):
+                _, s_att, _ = _unpack_snapshot(snap)
+                if isinstance(s_att, (list, tuple)):
+                    atts.extend(s_att)
+            return atts
+
+        def _collect_snapshot_urls(msg: Any) -> Tuple[List[str], List[str], List[str]]:
+            yt_u: List[str] = []
+            vid_u: List[str] = []
+            aud_u: List[str] = []
+            if msg is None:
+                return yt_u, vid_u, aud_u
+            for snap in _get_message_snapshots(msg):
+                s_cnt, s_att, s_emb = _unpack_snapshot(snap)
+                s_info = _inspect_source_media(s_att, s_emb, s_cnt)
+                yt_u.extend(s_info["youtube_urls"])
+                vid_u.extend(s_info["video_urls"])
+                aud_u.extend(s_info["audio_urls"])
+            return yt_u, vid_u, aud_u
+
+        def _validate_video_duration_and_clip(
+            dur_sec: float,
+            max_dur: int,
+            label_desc: str,
+        ) -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
+            clip = parse_timestamp_clip(prompt_text, total_duration=dur_sec)
+            if effective_video_mode in (VIDEO_MODE_AUDIO_ONLY, VIDEO_MODE_TRANSCRIPT_ONLY) and clip is not None:
+                clip_dur = clip[1] - clip[0]
+                if clip_dur <= max_dur:
+                    return clip, None
+                return (
+                    None,
+                    f"⏳ **Clip Too Long**: The requested window `{format_duration(clip[0])}–{format_duration(clip[1])}` "
+                    f"(`{format_duration(clip_dur)}`) on {label_desc} exceeds the configured limit of `{format_duration(max_dur)}`.",
+                )
+            if dur_sec > max_dur:
+                tip = ""
+                if effective_video_mode == VIDEO_MODE_AGENTIC and clip is not None and (clip[1] - clip[0]) <= max_dur:
+                    tip = (
+                        f"\n-# Tip: Switch to `audio_only` or `transcript_only` mode with `/videomode` to clip "
+                        f"`{format_duration(clip[0])}–{format_duration(clip[1])}` from longer videos."
+                    )
+                return (
+                    None,
+                    f"⏳ **Video Too Long**: {label_desc} is `{format_duration(dur_sec)}`, which exceeds the "
+                    f"configured limit of `{format_duration(max_dur)}`.{tip}",
+                )
+            return None, None
+
+        async def _probe_and_prepare_local_video(
+            raw_bytes: bytes,
+            mime: str,
+            fn: str,
+            dur_hint: Optional[float],
+            dedup_key: str,
+            source_url: Optional[str] = None,
+        ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+            dur_sec = await probe_local_media_duration(
+                raw_bytes,
+                filename=fn,
+                mime_type=mime,
+                attachment_duration=dur_hint,
+            )
+            item: Dict[str, Any] = {
+                "data": raw_bytes,
+                "mime_type": mime,
+                "filename": fn,
+                "label": fn,
+                "is_youtube": False,
+                "dedup_key": dedup_key,
+                "max_duration_seconds": self.video_local_max_duration,
+                "duration_seconds": dur_sec,
+            }
+            if source_url:
+                item["source_url"] = source_url
+
+            if dur_sec is None:
+                try:
+                    uploaded = await upload_gemini_file(raw_bytes, mime, display_name=fn)
+                except Exception as up_err:
+                    return None, f"⚠️ **Video Validation Failed**: Could not verify duration for `{fn}` ({up_err})."
+                up_name = uploaded.get("name")
+                if up_name:
+                    temp_gemini_files.append(up_name)
+                    item["gemini_file_name"] = up_name
+                if uploaded.get("uri"):
+                    item["gemini_file_uri"] = uploaded["uri"]
+                    # Release raw bytes immediately on low-RAM hosts (e.g. Raspberry Pi 3)
+                    item.pop("data", None)
+                dur_sec = uploaded.get("video_duration_seconds")
+                item["duration_seconds"] = dur_sec
+
+            if dur_sec is None:
+                return (
+                    None,
+                    f"⚠️ **Video Rejected**: Could not verify the duration of `{fn}`. "
+                    "To protect API credits, videos with unknown duration are not processed.",
+                )
+            clip, clip_err = _validate_video_duration_and_clip(
+                float(dur_sec),
+                self.video_local_max_duration,
+                f"`{fn}`",
+            )
+            if clip_err:
+                return None, clip_err
+            if clip is not None:
+                item["clip_start_seconds"] = clip[0]
+                item["clip_end_seconds"] = clip[1]
+                item["clipped_duration_seconds"] = float(clip[1] - clip[0])
+
+            return item, None
+
+        # --- Video extraction (capped at MAX_VIDEOS_PER_REQUEST) ---
+        if want_video:
+            seen_yt_ids: Set[str] = set()
+            seen_vid_urls: Set[str] = set()
+            curr_snap_yt, curr_snap_vid, _ = _collect_snapshot_urls(message)
+            ref_snap_yt, ref_snap_vid, _ = _collect_snapshot_urls(referenced_message)
+
+            # 1. Local video attachments (current message first, then referenced)
+            for msg_obj in (message, referenced_message):
+                if len(video_items) >= MAX_VIDEOS_PER_REQUEST:
+                    break
+                for att in _collect_attachments(msg_obj):
+                    if not is_video_attachment(att):
+                        continue
+                    data, ct, fn, dur_hint, att_id, err = await _fetch_media_from_attachment(att, MAX_VIDEO_FILE_SIZE)
+                    if err or not data:
+                        return await _fail(f"⚠️ **Video Error**: {err or f'Could not read `{fn}`.'}")
+                    mime = infer_video_mime(ct, fn)
+                    dedup_key = build_media_dedup_key("video", attachment_id=att_id, filename=fn, size=len(data))
+                    item, v_err = await _probe_and_prepare_local_video(data, mime, fn, dur_hint, dedup_key)
+                    if v_err or not item:
+                        return await _fail(v_err or f"⚠️ Could not process video `{fn}`.")
+                    video_items.append(item)
+                    break
+
+            # 2. YouTube URLs (current message first, then referenced)
+            if len(video_items) < MAX_VIDEOS_PER_REQUEST:
+                candidate_yt_urls = (
+                    list(curr_media_info.get("youtube_urls") or [])
+                    + curr_snap_yt
+                    + list(ref_media_info.get("youtube_urls") or [])
+                    + ref_snap_yt
+                )
+                for raw_yt in candidate_yt_urls:
+                    yt_id = extract_youtube_video_id(raw_yt)
+                    canon_url = canonicalize_youtube_url(raw_yt) or raw_yt
+                    if not yt_id or yt_id in seen_yt_ids:
+                        continue
+                    seen_yt_ids.add(yt_id)
+                    meta = await probe_youtube_metadata(canon_url)
+                    if meta.get("is_private_or_unavailable"):
+                        return await _fail(
+                            f"⚠️ **YouTube Video Unavailable**: That video appears to be private, deleted, or unavailable."
+                        )
+                    if meta.get("is_live"):
+                        return await _fail(
+                            "🚫 **Live Stream Blocked**: Live YouTube streams cannot be processed to prevent runaway API costs."
+                        )
+                    dur_sec = meta.get("duration_seconds")
+                    if dur_sec is None:
+                        return await _fail(
+                            "⚠️ **Video Rejected**: Could not verify the duration of this YouTube video. "
+                            "To protect API credits, videos with unknown duration are not processed."
+                        )
+                    title_note = f"This YouTube video (`{meta['title']}`)" if meta.get("title") else "This YouTube video"
+                    clip, clip_err = _validate_video_duration_and_clip(
+                        float(dur_sec),
+                        self.video_external_max_duration,
+                        title_note,
+                    )
+                    if clip_err:
+                        return await _fail(clip_err)
+                    title = meta.get("title")
+                    vid_entry: Dict[str, Any] = {
+                        "uri": canon_url,
+                        "source_url": raw_yt,
+                        "is_youtube": True,
+                        "youtube_id": yt_id,
+                        "title": title,
+                        "label": title or canon_url,
+                        "mime_type": "video/mp4",
+                        "duration_seconds": float(dur_sec),
+                        "max_duration_seconds": self.video_external_max_duration,
+                        "dedup_key": build_media_dedup_key("video", youtube_id=yt_id),
+                    }
+                    if clip is not None:
+                        vid_entry["clip_start_seconds"] = clip[0]
+                        vid_entry["clip_end_seconds"] = clip[1]
+                        vid_entry["clipped_duration_seconds"] = float(clip[1] - clip[0])
+                    video_items.append(vid_entry)
+                    break
+
+            # 3. Direct video URLs (current message first, then referenced)
+            if len(video_items) < MAX_VIDEOS_PER_REQUEST:
+                candidate_vid_urls = (
+                    list(curr_media_info.get("video_urls") or [])
+                    + curr_snap_vid
+                    + list(ref_media_info.get("video_urls") or [])
+                    + ref_snap_vid
+                )
+                for vid_url in candidate_vid_urls:
+                    if not vid_url or vid_url in seen_vid_urls:
+                        continue
+                    seen_vid_urls.add(vid_url)
+                    data, fetched_ct, err = await _fetch_media_bytes_from_url(vid_url, max_size=MAX_VIDEO_FILE_SIZE)
+                    if err or not data:
+                        return await _fail(f"⚠️ **Video Error**: {err or 'Could not download video URL.'}")
+                    fn = os.path.basename(urllib.parse.urlparse(vid_url).path) or "video.mp4" if "urllib" in globals() else (vid_url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1] or "video.mp4")
+                    mime = infer_video_mime(fetched_ct, fn)
+                    dedup_key = build_media_dedup_key("video", url=vid_url)
+                    item, v_err = await _probe_and_prepare_local_video(data, mime, fn, None, dedup_key, source_url=vid_url)
+                    if v_err or not item:
+                        return await _fail(v_err or f"⚠️ Could not process video `{fn}`.")
+                    video_items.append(item)
+                    break
+
+        # --- Audio extraction (capped at MAX_AUDIO_PER_REQUEST and cumulative audio_max_duration) ---
+        if want_audio:
+            cumulative_audio_dur = 0.0
+            seen_aud_urls: Set[str] = set()
+            _, _, curr_snap_aud = _collect_snapshot_urls(message)
+            _, _, ref_snap_aud = _collect_snapshot_urls(referenced_message)
+
+            def _apply_audio_clip(aud_entry: Dict[str, Any], dur_sec: Optional[float]) -> Optional[float]:
+                if dur_sec is None:
+                    return None
+                clip = parse_timestamp_clip(prompt_text, total_duration=float(dur_sec))
+                if clip is not None:
+                    aud_entry["clip_start_seconds"] = clip[0]
+                    aud_entry["clip_end_seconds"] = clip[1]
+                    aud_entry["clipped_duration_seconds"] = float(clip[1] - clip[0])
+                    return float(clip[1] - clip[0])
+                return float(dur_sec)
+
+            # 1. Local audio attachments / voice messages
+            for msg_obj in (message, referenced_message):
+                if len(audio_items) >= MAX_AUDIO_PER_REQUEST:
+                    break
+                for att in _collect_attachments(msg_obj):
+                    if len(audio_items) >= MAX_AUDIO_PER_REQUEST:
+                        break
+                    if not is_audio_attachment(att):
+                        continue
+                    data, ct, fn, dur_hint, att_id, err = await _fetch_media_from_attachment(att, MAX_AUDIO_FILE_SIZE)
+                    if err or not data:
+                        return await _fail(f"⚠️ **Audio Error**: {err or f'Could not read `{fn}`.'}")
+                    mime = infer_audio_mime(ct, fn)
+                    dur_sec = await probe_local_media_duration(
+                        data,
+                        filename=fn,
+                        mime_type=mime,
+                        attachment_duration=dur_hint,
+                    )
+                    if dur_sec is None and len(data) > UNKNOWN_AUDIO_DURATION_MAX_BYTES:
+                        return await _fail(
+                            f"⚠️ **Audio Rejected**: Could not verify the duration of `{fn}` "
+                            f"(larger than {UNKNOWN_AUDIO_DURATION_MAX_BYTES // (1024 * 1024)}MB). "
+                            "To protect API credits, large audio files with unknown duration are not processed."
+                        )
+                    dedup_key = build_media_dedup_key("audio", attachment_id=att_id, filename=fn, size=len(data))
+                    aud_entry: Dict[str, Any] = {
+                        "data": data,
+                        "mime_type": mime,
+                        "filename": fn,
+                        "label": fn,
+                        "duration_seconds": dur_sec,
+                        "max_duration_seconds": self.audio_max_duration,
+                        "dedup_key": dedup_key,
+                    }
+                    effective_dur = _apply_audio_clip(aud_entry, dur_sec)
+                    if effective_dur is not None:
+                        if cumulative_audio_dur + effective_dur > self.audio_max_duration:
+                            return await _fail(
+                                f"⏳ **Audio Too Long**: `{fn}` brings total audio duration to "
+                                f"`{format_duration(cumulative_audio_dur + effective_dur)}`, exceeding the configured "
+                                f"limit of `{format_duration(self.audio_max_duration)}`."
+                            )
+                        cumulative_audio_dur += effective_dur
+                    audio_items.append(aud_entry)
+
+            # 2. Direct audio URLs
+            if len(audio_items) < MAX_AUDIO_PER_REQUEST:
+                candidate_aud_urls = (
+                    list(curr_media_info.get("audio_urls") or [])
+                    + curr_snap_aud
+                    + list(ref_media_info.get("audio_urls") or [])
+                    + ref_snap_aud
+                )
+                for aud_url in candidate_aud_urls:
+                    if len(audio_items) >= MAX_AUDIO_PER_REQUEST:
+                        break
+                    if not aud_url or aud_url in seen_aud_urls:
+                        continue
+                    seen_aud_urls.add(aud_url)
+                    data, fetched_ct, err = await _fetch_media_bytes_from_url(aud_url, max_size=MAX_AUDIO_FILE_SIZE)
+                    if err or not data:
+                        return await _fail(f"⚠️ **Audio Error**: {err or 'Could not download audio URL.'}")
+                    fn = aud_url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1] or "audio.mp3"
+                    mime = infer_audio_mime(fetched_ct, fn)
+                    dur_sec = await probe_local_media_duration(data, filename=fn, mime_type=mime)
+                    if dur_sec is None and len(data) > UNKNOWN_AUDIO_DURATION_MAX_BYTES:
+                        return await _fail(
+                            f"⚠️ **Audio Rejected**: Could not verify the duration of `{fn}` "
+                            f"(larger than {UNKNOWN_AUDIO_DURATION_MAX_BYTES // (1024 * 1024)}MB). "
+                            "To protect API credits, large audio files with unknown duration are not processed."
+                        )
+                    dedup_key = build_media_dedup_key("audio", url=aud_url)
+                    aud_entry = {
+                        "data": data,
+                        "mime_type": mime,
+                        "filename": fn,
+                        "label": fn,
+                        "source_url": aud_url,
+                        "duration_seconds": dur_sec,
+                        "max_duration_seconds": self.audio_max_duration,
+                        "dedup_key": dedup_key,
+                    }
+                    effective_dur = _apply_audio_clip(aud_entry, dur_sec)
+                    if effective_dur is not None:
+                        if cumulative_audio_dur + effective_dur > self.audio_max_duration:
+                            return await _fail(
+                                f"⏳ **Audio Too Long**: `{fn}` brings total audio duration to "
+                                f"`{format_duration(cumulative_audio_dur + effective_dur)}`, exceeding the configured "
+                                f"limit of `{format_duration(self.audio_max_duration)}`."
+                            )
+                        cumulative_audio_dur += effective_dur
+                    audio_items.append(aud_entry)
+
+        return audio_items, video_items, temp_gemini_files, None
+
+    async def _finalize_and_deliver_response(
+        self,
+        channel: Any,
+        author_id: int,
+        status_msg: Any,
+        prompt: str,
+        llm_response: Optional[str],
+        resp_metadata: Dict[str, Any],
+        routing_decision: Any,
+        current_system_prompt: str,
+        current_prompt_name: str,
+        images: Optional[List[Dict[str, Any]]] = None,
+        audio: Optional[List[Dict[str, Any]]] = None,
+        videos: Optional[List[Dict[str, Any]]] = None,
+        budget_downgraded: bool = False,
+        used_cached_media: bool = False,
+    ) -> None:
+        """
+        Records usage/cost metadata, updates text-only conversation history, increments
+        media quotas, cooldowns, summary cache, and dedup history on success only,
+        appends footers, and delivers the reply.
+        """
+        images = images or []
+        audio = audio or []
+        videos = videos or []
+
+        if not llm_response:
+            if status_msg:
+                try:
+                    await status_msg.edit(content="⚠️ No response was received from the model.", view=None)
+                except TypeError:
+                    await status_msg.edit(content="⚠️ No response was received from the model.")
+            return
+
+        api_calls = [
+            dict(c)
+            for c in (resp_metadata.get("api_calls") or [])
+            if isinstance(c, dict)
+        ]
+        dec_records = getattr(routing_decision, "usage_records", None) if routing_decision is not None else None
+        if dec_records and not any(c.get("stage") == "decision" for c in api_calls):
+            api_calls = [dict(c) for c in dec_records if isinstance(c, dict)] + api_calls
+        cost_summary = summarize_request_cost(api_calls)
+        if cost_summary.get("total_cost", 0.0) > 0 and not cost_summary.get("is_local_only"):
+            self.record_api_spend(cost_summary["total_cost"])
+
+        actual_video_mode = resp_metadata.get("video_processing_mode") if videos else None
+        video_dur_vals = [
+            float(v["clipped_duration_seconds"])
+            if isinstance(v.get("clipped_duration_seconds"), (int, float)) and not isinstance(v.get("clipped_duration_seconds"), bool)
+            else float(v["duration_seconds"])
+            for v in videos
+            if isinstance(v, dict) and (
+                (isinstance(v.get("clipped_duration_seconds"), (int, float)) and not isinstance(v.get("clipped_duration_seconds"), bool))
+                or (isinstance(v.get("duration_seconds"), (int, float)) and not isinstance(v.get("duration_seconds"), bool))
+            )
+        ]
+        audio_dur_vals = [
+            float(a["clipped_duration_seconds"])
+            if isinstance(a.get("clipped_duration_seconds"), (int, float)) and not isinstance(a.get("clipped_duration_seconds"), bool)
+            else float(a["duration_seconds"])
+            for a in audio
+            if isinstance(a, dict) and (
+                (isinstance(a.get("clipped_duration_seconds"), (int, float)) and not isinstance(a.get("clipped_duration_seconds"), bool))
+                or (isinstance(a.get("duration_seconds"), (int, float)) and not isinstance(a.get("duration_seconds"), bool))
+            )
+        ]
+        video_dur = sum(video_dur_vals) if video_dur_vals else None
+        audio_dur = sum(audio_dur_vals) if audio_dur_vals else None
+
+        # Record details for /info and /cost commands regarding this last response generated
+        self.last_response_info = {
+            "provider": resp_metadata.get("provider", self.llm_provider),
+            "model": resp_metadata.get("model", self.gemini_model if self.llm_provider == "GEMINI" else "local-model"),
+            "temperature": resp_metadata.get("temperature", self.temperature),
+            "grounding_mode": self.grounding_mode,
+            "grounding_resolved_mode": resp_metadata.get("grounding_resolved_mode", self.grounding_mode),
+            "grounding_enabled": self.grounding_enabled,
+            "grounding_used": resp_metadata.get("grounding_used", False),
+            "system_prompt": current_system_prompt,
+            "prompt_name": current_prompt_name,
+            "random_mode": self.random_mode,
+            "image_processing_used": bool(images and len(images) > 0),
+            "audio_processing_used": bool(audio and len(audio) > 0),
+            "video_processing_used": bool(videos and len(videos) > 0),
+            "video_processing_mode": actual_video_mode,
+            "video_duration_seconds": video_dur,
+            "audio_duration_seconds": audio_dur,
+            "fallback_used": resp_metadata.get("fallback_used", False),
+            "fallback_model": resp_metadata.get("fallback_model"),
+            "fallback_reason": resp_metadata.get("fallback_reason"),
+            "primary_retries": resp_metadata.get("primary_retries", 0),
+            "primary_model": resp_metadata.get("primary_model"),
+            "decision_used": routing_decision is not None,
+            "decision_model": resp_metadata.get("decision_model") or (routing_decision.decision_model_used if routing_decision else self.gemini_decision_model),
+            "decision_provider": resp_metadata.get("decision_provider") or (routing_decision.decision_provider if routing_decision else None),
+            "decision_fallback_used": resp_metadata.get("decision_fallback_used", routing_decision.decision_fallback_used if routing_decision else False),
+            "decision_fallback_reason": resp_metadata.get("decision_fallback_reason") or (routing_decision.decision_fallback_reason if routing_decision else None),
+            "decision_web_search": resp_metadata.get("decision_web_search", routing_decision.needs_web_search if routing_decision else None),
+            "decision_image_processing": resp_metadata.get("decision_image_processing", routing_decision.needs_image_processing if routing_decision else None),
+            "decision_audio_processing": resp_metadata.get("decision_audio_processing", getattr(routing_decision, "needs_audio_processing", None) if routing_decision else None),
+            "decision_video_processing": resp_metadata.get("decision_video_processing", getattr(routing_decision, "needs_video_processing", None) if routing_decision else None),
+            "google_search_queries": resp_metadata.get("google_search_queries"),
+            "web_search_queries": resp_metadata.get("web_search_queries"),
+            "web_search_pages_read": resp_metadata.get("web_search_pages_read", 0),
+            "api_calls": api_calls,
+            "cost_summary": cost_summary,
+        }
+
+        async def _edit_status_plain(content: str) -> None:
+            if not status_msg:
+                return
+            try:
+                await status_msg.edit(content=content, view=None)
+            except TypeError:
+                await status_msg.edit(content=content)
+
+        # If this is an error reported from the LLM provider, show it directly without saving to history or quota
+        if llm_response.startswith("⚠️"):
+            print(f"Reporting LLM error to user: {llm_response}")
+            await _edit_status_plain(llm_response)
+            return
+
+        # Check AI's response for banned words
+        if self.contains_banned_word(llm_response):
+            await _edit_status_plain("I'm sorry, the generated response contained inappropriate content and has been blocked.")
+            print("Blocked an AI response due to a banned word.")
+            return
+
+        # Save strictly text-only placeholders to history (NEVER raw media bytes/URIs)
+        channel_id = channel.id
+        history = self.message_history.setdefault(channel_id, [])
+        history_tags: List[str] = []
+        if images:
+            history_tags.append(f"[Attached {len(images)} image(s)]")
+        if actual_video_mode == VIDEO_MODE_TRANSCRIPT_ONLY:
+            mode_tag = "transcript-only"
+        elif actual_video_mode == VIDEO_MODE_AUDIO_ONLY:
+            mode_tag = "audio-only"
+        else:
+            mode_tag = "agentic"
+        for vid in videos:
+            v_label = vid.get("label") or vid.get("title") or vid.get("filename") or "video"
+            v_dur = vid.get("duration_seconds")
+            dur_txt = f", {format_duration(v_dur)}" if isinstance(v_dur, (int, float)) and not isinstance(v_dur, bool) else ""
+            cs = vid.get("clip_start_seconds")
+            ce = vid.get("clip_end_seconds")
+            clip_txt = f", clip {format_duration(cs)}–{format_duration(ce)}" if cs is not None and ce is not None else ""
+            history_tags.append(f"[Processed video ({mode_tag}): {v_label}{dur_txt}{clip_txt}]")
+        for aud in audio:
+            a_label = aud.get("label") or aud.get("filename") or "audio"
+            a_dur = aud.get("duration_seconds")
+            dur_txt = f", {format_duration(a_dur)}" if isinstance(a_dur, (int, float)) and not isinstance(a_dur, bool) else ""
+            cs = aud.get("clip_start_seconds")
+            ce = aud.get("clip_end_seconds")
+            clip_txt = f", clip {format_duration(cs)}–{format_duration(ce)}" if cs is not None and ce is not None else ""
+            history_tags.append(f"[Processed audio: {a_label}{dur_txt}{clip_txt}]")
+        history_prompt = prompt if not history_tags else (f"{prompt}\n" + "\n".join(history_tags) if prompt else "\n".join(history_tags))
+
+        history.append({"role": "user", "content": history_prompt})
+        history.append({"role": "assistant", "content": llm_response})
+
+        # Keep the history to a manageable size
+        if len(history) > self.max_history * 2:  # Each interaction is 2 messages
+            self.message_history[channel_id] = history[-(self.max_history * 2):]
+
+        # Record quota, cooldown, summary cache, and processed-media dedup history ONLY after successful non-error delivery
+        if videos or audio:
+            self.record_user_media_cooldown(author_id)
+        if videos:
+            self.record_user_media_usage(author_id, "video", count=len(videos))
+            self.record_processed_media(channel_id, videos, kind="video", mode=actual_video_mode)
+            self.cache_media_result(videos, kind="video", summary_text=llm_response, prompt=prompt, mode=actual_video_mode)
+        if audio:
+            self.record_user_media_usage(author_id, "audio", count=len(audio))
+            self.record_processed_media(channel_id, audio, kind="audio")
+            self.cache_media_result(audio, kind="audio", summary_text=llm_response, prompt=prompt)
+
+        # Append notice if system prompt was altered from default or random mode is on
+        discord_response = consolidate_source_citations(llm_response)
+        if (current_prompt_name and current_prompt_name.lower() != "default") or self.random_mode:
+            random_suffix = " (random)" if self.random_mode else ""
+            discord_response = f"{discord_response.rstrip()}\n-# System prompt: {current_prompt_name}{random_suffix}"
+
+        # Append notice if fallback model was used
+        if resp_metadata.get("fallback_used"):
+            used_fallback = resp_metadata.get("fallback_model") or self.gemini_fallback_model
+            fb_reason = resp_metadata.get("fallback_reason")
+            reason_suffix = f" ({fb_reason})" if fb_reason else ""
+            discord_response = f"{discord_response.rstrip()}\n-# Fallback model used: {used_fallback}{reason_suffix}"
+
+        # Append video mode / clip / budget-saver / cached-summary footer (matches search_agent._BOT_FOOTER_LINE_RE)
+        if videos:
+            clip_suffix = ""
+            for v in videos:
+                cs = v.get("clip_start_seconds")
+                ce = v.get("clip_end_seconds")
+                if cs is not None and ce is not None:
+                    clip_suffix = f" (clip {format_duration(cs)}–{format_duration(ce)})"
+                    break
+            budget_suffix = " (budget saver)" if budget_downgraded else ""
+            if actual_video_mode == VIDEO_MODE_AUDIO_ONLY:
+                base_label = "audio-only mode"
+            elif actual_video_mode == VIDEO_MODE_TRANSCRIPT_ONLY:
+                base_label = "transcript-only mode"
+            else:
+                base_label = "agentic mode"
+            if actual_video_mode in (VIDEO_MODE_AUDIO_ONLY, VIDEO_MODE_TRANSCRIPT_ONLY) or clip_suffix or budget_downgraded:
+                discord_response = f"{discord_response.rstrip()}\n-# Video processed: {base_label}{clip_suffix}{budget_suffix}"
+        elif used_cached_media:
+            discord_response = f"{discord_response.rstrip()}\n-# Video context: cached summary"
+
+        # Determine profile picture and username for current prompt
+        profile = self.get_prompt_profile(current_prompt_name)
+        avatar_url = profile.get("avatar_url")
+        webhook_username = profile.get("username")
+
+        if not webhook_username and self.user:
+            webhook_username = self.user.display_name or self.user.name
+
+        if not avatar_url and self.user and hasattr(self.user, "display_avatar") and self.user.display_avatar:
+            avatar_url = self.user.display_avatar.url
+
+        sent_via_webhook = await self.send_via_webhook(
+            channel=channel,
+            content=discord_response,
+            username=webhook_username,
+            avatar_url=avatar_url,
+            prompt_name=current_prompt_name
+        )
+
+        if sent_via_webhook:
+            if status_msg:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+        else:
+            if status_msg:
+                if len(discord_response) > 2000:
+                    parts = chunk_discord_message(discord_response, max_len=2000)
+                    await _edit_status_plain(parts[0])
+                    for part in parts[1:]:
+                        await channel.send(part)
+                else:
+                    await _edit_status_plain(discord_response)
+            else:
+                if len(discord_response) > 2000:
+                    parts = chunk_discord_message(discord_response, max_len=2000)
+                    for part in parts:
+                        await channel.send(part)
+                else:
+                    await channel.send(discord_response)
 
     def can_user_generate_images(self, user: Any, guild: Any) -> Tuple[bool, Optional[str]]:
         """
@@ -1809,6 +3654,8 @@ class LLMBot(commands.Bot):
                 )
             )
             cost_summary = summarize_request_cost(api_calls)
+            if cost_summary.get("total_cost", 0.0) > 0 and not cost_summary.get("is_local_only"):
+                self.record_api_spend(cost_summary["total_cost"])
 
             self.last_response_info = {
                 "provider": "GEMINI",
@@ -1955,8 +3802,8 @@ class LLMBot(commands.Bot):
                                 ref_media_info = _inspect_message_media(referenced_message)
                                 raw_ref_content = getattr(referenced_message, "content", None)
                                 clean_ref_content = raw_ref_content.strip() if isinstance(raw_ref_content, str) else ""
-                                # Strip footer subtexts from bot responses (e.g., -# System prompt: ... or -# Fallback model used: ...)
-                                clean_ref_content = re.sub(r'(?m)^-#\s*(?:System prompt|Fallback model used):.*$', '', clean_ref_content).strip()
+                                # Strip footer subtexts from bot responses (e.g., -# System prompt: ..., -# Fallback model used: ..., -# Video processed: ..., -# Video context: ...)
+                                clean_ref_content = re.sub(r'(?m)^-#\s*(?:System prompt|Fallback model used|Video processed|Video context):.*$', '', clean_ref_content).strip()
 
                                 # If referenced message is a forwarded message, its caption/text may be inside its snapshots
                                 if not clean_ref_content:
@@ -2025,8 +3872,48 @@ class LLMBot(commands.Bot):
                     curr_media_info = _inspect_message_media(message, extra_embeds=extra_curr_embeds)
                     curr_embed_text = _extract_embed_text_from_message(message, extra_embeds=extra_curr_embeds)
 
+                channel_id = message.channel.id
+                all_v_keys = list(curr_media_info.get("video_keys") or []) + list(ref_media_info.get("video_keys") or [])
+                all_a_keys = list(curr_media_info.get("audio_keys") or []) + list(ref_media_info.get("audio_keys") or [])
+                already_proc_videos = self.find_already_processed_media(channel_id, all_v_keys)
+                already_proc_audio = self.find_already_processed_media(channel_id, all_a_keys)
+
+                cached_videos = self.get_cached_media_entries(all_v_keys)
+                cached_audio = self.get_cached_media_entries(all_a_keys)
+                if cached_videos:
+                    cached_v_map = {e["dedup_key"]: e for e in cached_videos if e.get("dedup_key")}
+                    seen_v_keys: Set[str] = set()
+                    for entry in already_proc_videos:
+                        ek = entry.get("dedup_key")
+                        if ek:
+                            seen_v_keys.add(ek)
+                            if ek in cached_v_map and not entry.get("summary") and cached_v_map[ek].get("summary"):
+                                entry["summary"] = cached_v_map[ek]["summary"]
+                    for ek, c_entry in cached_v_map.items():
+                        if ek not in seen_v_keys:
+                            already_proc_videos.append(dict(c_entry))
+                            seen_v_keys.add(ek)
+                if cached_audio:
+                    cached_a_map = {e["dedup_key"]: e for e in cached_audio if e.get("dedup_key")}
+                    seen_a_keys: Set[str] = set()
+                    for entry in already_proc_audio:
+                        ek = entry.get("dedup_key")
+                        if ek:
+                            seen_a_keys.add(ek)
+                            if ek in cached_a_map and not entry.get("summary") and cached_a_map[ek].get("summary"):
+                                entry["summary"] = cached_a_map[ek]["summary"]
+                    for ek, c_entry in cached_a_map.items():
+                        if ek not in seen_a_keys:
+                            already_proc_audio.append(dict(c_entry))
+                            seen_a_keys.add(ek)
+
                 media_context = {
                     "has_any_media_candidates": bool(curr_media_info["has_media"] or ref_media_info["has_media"]),
+                    "has_image_candidates": bool(curr_media_info.get("has_image_media") or ref_media_info.get("has_image_media")),
+                    "has_audio_candidates": bool(curr_media_info.get("has_audio_media") or ref_media_info.get("has_audio_media")),
+                    "has_video_candidates": bool(curr_media_info.get("has_video_media") or ref_media_info.get("has_video_media")),
+                    "already_processed_videos": already_proc_videos,
+                    "already_processed_audio": already_proc_audio,
                     "current_message": curr_media_info,
                     "referenced_message": ref_media_info,
                     "has_current_urls": bool(curr_media_info["urls"]),
@@ -2065,7 +3952,6 @@ class LLMBot(commands.Bot):
                     print(f"Rejected prompt from {message.author.name} due to banned word.")
                     return
 
-                channel_id = message.channel.id
                 if channel_id not in self.message_history:
                     self.message_history[channel_id] = []
                 history = self.message_history[channel_id]
@@ -2076,6 +3962,8 @@ class LLMBot(commands.Bot):
                     media_context=media_context,
                     allow_web_search=self.grounding_enabled,
                     allow_image_generation=True,
+                    allow_audio=True,
+                    allow_video=(self.video_processing_mode != VIDEO_MODE_OFF),
                     decision_model=self.gemini_decision_model,
                     fallback_model=self.gemini_fallback_model,
                     active_provider=self.llm_provider,
@@ -2191,302 +4079,541 @@ class LLMBot(commands.Bot):
                         await status_msg.edit(content=err_msg)
                     return
 
+                curr_v_keys = list(curr_media_info.get("video_keys") or [])
+                curr_a_keys = list(curr_media_info.get("audio_keys") or [])
+                has_unprocessed_curr_video = bool(curr_media_info.get("has_video_media")) and not bool(
+                    self.find_already_processed_media(channel_id, curr_v_keys)
+                    or self.get_cached_media_entries(curr_v_keys)
+                )
+                has_unprocessed_curr_audio = bool(curr_media_info.get("has_audio_media")) and not bool(
+                    self.find_already_processed_media(channel_id, curr_a_keys)
+                    or self.get_cached_media_entries(curr_a_keys)
+                )
+
+                raw_words = [re.sub(r'[.,;:!?)]+$', '', w) for w in raw_prompt.split()]
+                vid_url_set = {
+                    re.sub(r'[.,;:!?)]+$', '', u)
+                    for u in (list(curr_media_info.get("video_urls") or []))
+                    if u
+                }
+                aud_url_set = {
+                    re.sub(r'[.,;:!?)]+$', '', u)
+                    for u in (list(curr_media_info.get("audio_urls") or []))
+                    if u
+                }
+                bare_video_prompt = (not raw_words) or all(
+                    is_youtube_url(w) or w in vid_url_set for w in raw_words
+                )
+                bare_audio_prompt = (not raw_words) or all(w in aud_url_set for w in raw_words)
+
+                if self.video_processing_mode == VIDEO_MODE_OFF or not media_context["has_video_candidates"]:
+                    should_process_video = False
+                elif routing_decision is not None:
+                    should_process_video = bool(getattr(routing_decision, "needs_video_processing", False))
+                    if bare_video_prompt and not forwarded_caption and has_unprocessed_curr_video:
+                        should_process_video = True
+                else:
+                    # Decision failed: fail-closed for referenced or already-processed video
+                    should_process_video = has_unprocessed_curr_video
+
+                if not media_context["has_audio_candidates"]:
+                    should_process_audio = False
+                elif routing_decision is not None:
+                    should_process_audio = bool(getattr(routing_decision, "needs_audio_processing", False))
+                    if bare_audio_prompt and not forwarded_caption and has_unprocessed_curr_audio:
+                        should_process_audio = True
+                else:
+                    # Decision failed: fail-closed for referenced or already-processed audio
+                    should_process_audio = has_unprocessed_curr_audio
+
                 if routing_decision is not None:
                     should_process_images = bool(
-                        routing_decision.needs_image_processing and media_context["has_any_media_candidates"]
+                        routing_decision.needs_image_processing and media_context["has_image_candidates"]
                     )
-                    # Safety guard: if user sent a bare mention with image attachments, media embeds, or replied media, always process images
-                    if not raw_prompt and not forwarded_caption and (
-                        curr_media_info["image_attachments"]
-                        or curr_media_info["embeds"]
-                        or curr_media_info["snapshot_media"]["has_media"]
-                        or ref_media_info["has_media"]
+                    # Safety guard: if user sent a bare mention with image attachments, media embeds, or replied image media
+                    # (and NOT a pure video/audio/YouTube message), always process images
+                    if (
+                        not raw_prompt
+                        and not forwarded_caption
+                        and not should_process_video
+                        and not should_process_audio
+                        and not curr_media_info.get("has_video_media")
+                        and not curr_media_info.get("has_audio_media")
+                        and (
+                            curr_media_info["image_attachments"]
+                            or curr_media_info["embeds"]
+                            or curr_media_info["snapshot_media"]["has_media"]
+                            or ref_media_info.get("has_image_media")
+                        )
                     ):
                         should_process_images = True
                 else:
-                    should_process_images = bool(media_context["has_any_media_candidates"])
+                    should_process_images = bool(media_context["has_image_candidates"])
+
+                effective_video_mode = self.video_processing_mode
+                budget_downgraded = False
+                used_cached_media = False
+
+                # Pre-flight anti-abuse checks BEFORE downloading/uploading any audio or video
+                if should_process_video or should_process_audio:
+                    if self.llm_provider != "GEMINI":
+                        await status_msg.edit(
+                            content=(
+                                f"⚠️ **Media Processing Unavailable**: Audio and video processing requires the "
+                                f"**Google Gemini** provider (currently using `{self.llm_provider}`). "
+                                f"An administrator can switch providers with `/provider Gemini`."
+                            )
+                        )
+                        return
+                    allowed_media, role_err = self.can_user_process_media(message.author, getattr(message, "guild", None))
+                    if not allowed_media:
+                        await status_msg.edit(content=role_err or "🚫 You do not have permission to process audio or video.")
+                        return
+                    budget = self.get_budget_status()
+                    if budget["is_exceeded"]:
+                        cap_bits: List[str] = []
+                        if budget["daily_limit"] > 0:
+                            cap_bits.append(f"daily `{format_usd(budget['daily_spent'])}/{format_usd(budget['daily_limit'])}`")
+                        if budget["monthly_limit"] > 0:
+                            cap_bits.append(f"monthly `{format_usd(budget['monthly_spent'])}/{format_usd(budget['monthly_limit'])}`")
+                        cap_txt = f" ({', '.join(cap_bits)})" if cap_bits else ""
+                        await status_msg.edit(
+                            content=(
+                                f"💸 **API Budget Reached**: Spend limit has been reached{cap_txt}. "
+                                f"Audio and video processing is paused until the budget resets (an administrator can adjust or reset it with `/budget`)."
+                            )
+                        )
+                        return
+                    if should_process_video and budget["is_warning"] and effective_video_mode == VIDEO_MODE_AGENTIC:
+                        effective_video_mode = VIDEO_MODE_AUDIO_ONLY
+                        budget_downgraded = True
+                    if message.author.id in self._active_media_users:
+                        await status_msg.edit(
+                            content="⏳ You already have an active audio/video request in progress. Please wait for it to finish."
+                        )
+                        return
+                    if len(self._active_media_users) >= MAX_GLOBAL_CONCURRENT_MEDIA:
+                        await status_msg.edit(
+                            content=(
+                                f"⏳ The bot is already processing the maximum of **{MAX_GLOBAL_CONCURRENT_MEDIA}** "
+                                f"concurrent audio/video requests. Please try again shortly."
+                            )
+                        )
+                        return
+                    cd_rem = self.get_user_media_cooldown_remaining(message.author)
+                    if cd_rem > 0:
+                        await status_msg.edit(
+                            content=f"⏳ Please wait **{cd_rem}s** before sending another audio/video request."
+                        )
+                        return
+                    if should_process_video:
+                        if self.video_daily_limit <= 0:
+                            await status_msg.edit(
+                                content="🚫 **Video Processing Disabled**: The daily video limit is set to **0** by an administrator."
+                            )
+                            return
+                        used_vid = self.get_user_daily_media_usage(message.author.id, "video")
+                        if used_vid >= self.video_daily_limit:
+                            await status_msg.edit(
+                                content=(
+                                    f"⏳ **Daily Video Limit Reached**: You have used **{used_vid}/{self.video_daily_limit}** "
+                                    f"video requests today. Limits reset daily (failed attempts do not count)."
+                                )
+                            )
+                            return
+                    if should_process_audio:
+                        if self.audio_daily_limit <= 0:
+                            await status_msg.edit(
+                                content="🚫 **Audio Processing Disabled**: The daily audio limit is set to **0** by an administrator."
+                            )
+                            return
+                        used_aud = self.get_user_daily_media_usage(message.author.id, "audio")
+                        if used_aud >= self.audio_daily_limit:
+                            await status_msg.edit(
+                                content=(
+                                    f"⏳ **Daily Audio Limit Reached**: You have used **{used_aud}/{self.audio_daily_limit}** "
+                                    f"audio requests today. Limits reset daily (failed attempts do not count)."
+                                )
+                            )
+                            return
 
                 images: List[Dict[str, Any]] = []
+                audio: List[Dict[str, Any]] = []
+                videos: List[Dict[str, Any]] = []
                 ref_images: List[Dict[str, Any]] = []
+                temp_gemini_files: List[str] = []
+                handed_off_to_view = False
+                media_guard_active = False
+                resp_metadata: Dict[str, Any] = {}
                 is_only_media_link = False
                 prompt = raw_prompt
 
-                if should_process_images:
-                    await status_msg.edit(content="🖼️ **Processing image(s)...** Please wait, image analysis can take a moment.")
+                if should_process_video or should_process_audio:
+                    self._active_media_users.add(message.author.id)
+                    media_guard_active = True
 
-                    if referenced_message is not None and ref_media_info["has_media"]:
-                        ref_images = await _extract_images_from_message(referenced_message)
-                        if ref_images:
-                            images.extend(ref_images)
-                            print(f"Extracted {len(ref_images)} image(s) from referenced message by {referenced_message.author.name}")
+                try:
+                    if should_process_video or should_process_audio:
+                        if should_process_video:
+                            if effective_video_mode == VIDEO_MODE_TRANSCRIPT_ONLY:
+                                mode_note = "transcript-only"
+                            elif effective_video_mode == VIDEO_MODE_AUDIO_ONLY:
+                                mode_note = "audio-only"
+                            else:
+                                mode_note = "agentic"
+                            if budget_downgraded:
+                                mode_note += " (budget saver)"
+                            await status_msg.edit(content=f"🎬 **Processing video ({mode_note})...** Checking duration and preparing media.")
+                        else:
+                            await status_msg.edit(content="🎧 **Processing audio...** Checking duration and preparing clip.")
 
-                        ref_urls = [img.get("source_url") for img in ref_images if img.get("source_url")]
-                        ref_found_urls = re.findall(r'https?://[^\s<>"\'`]+', clean_ref_content)
-                        is_only_media_link = clean_ref_content in ref_urls or (
-                            bool(ref_found_urls) and all(
-                                re.sub(r'[.,;:!?)]+$', '', w) in ref_urls
-                                for w in clean_ref_content.split()
+                        audio, videos, temp_gemini_files, media_err = await self._extract_audio_and_videos(
+                            message=message,
+                            referenced_message=referenced_message,
+                            curr_media_info=curr_media_info,
+                            ref_media_info=ref_media_info,
+                            want_audio=should_process_audio,
+                            want_video=should_process_video,
+                            effective_video_mode=effective_video_mode,
+                            extra_curr_embeds=extra_curr_embeds,
+                            prompt_text=raw_prompt,
+                        )
+                        if media_err:
+                            await status_msg.edit(content=media_err)
+                            return
+
+                        if videos:
+                            extracted_vid_urls = {
+                                re.sub(r'[.,;:!?)]+$', '', v.get("source_url", ""))
+                                for v in videos if v.get("source_url")
+                            }
+                            remaining = [
+                                w for w in prompt.split()
+                                if (
+                                    re.sub(r'[.,;:!?)]+$', '', w) not in extracted_vid_urls
+                                    and not (any(v.get("is_youtube") for v in videos) and is_youtube_url(re.sub(r'[.,;:!?)]+$', '', w)))
+                                )
+                            ]
+                            if not remaining:
+                                prompt = ""
+
+                        if audio:
+                            extracted_aud_urls = {
+                                re.sub(r'[.,;:!?)]+$', '', a.get("source_url", ""))
+                                for a in audio if a.get("source_url")
+                            }
+                            if extracted_aud_urls:
+                                remaining = [
+                                    w for w in prompt.split()
+                                    if re.sub(r'[.,;:!?)]+$', '', w) not in extracted_aud_urls
+                                ]
+                                if not remaining:
+                                    prompt = ""
+
+                    if should_process_images:
+                        if not should_process_video and not should_process_audio:
+                            await status_msg.edit(content="🖼️ **Processing image(s)...** Please wait, image analysis can take a moment.")
+
+                        skip_yt_thumbs = bool(should_process_video)
+                        extract_img_kwargs: Dict[str, Any] = {}
+                        if skip_yt_thumbs:
+                            extract_img_kwargs["skip_youtube_thumbnails"] = True
+                        if referenced_message is not None and ref_media_info["has_media"]:
+                            ref_images = await _extract_images_from_message(
+                                referenced_message,
+                                **extract_img_kwargs,
+                            )
+                            if ref_images:
+                                images.extend(ref_images)
+                                print(f"Extracted {len(ref_images)} image(s) from referenced message by {referenced_message.author.name}")
+
+                            ref_urls = [img.get("source_url") for img in ref_images if img.get("source_url")]
+                            ref_found_urls = re.findall(r'https?://[^\s<>"\'`]+', clean_ref_content)
+                            is_only_media_link = clean_ref_content in ref_urls or (
+                                bool(ref_found_urls) and all(
+                                    re.sub(r'[.,;:!?)]+$', '', w) in ref_urls
+                                    for w in clean_ref_content.split()
+                                )
+                            )
+
+                        # If current message has URLs but no attachments or embeds yet (and wasn't already refetched), wait briefly for Discord to unfurl embeds
+                        curr_attachments = getattr(message, "attachments", None)
+                        curr_embeds = getattr(message, "embeds", None)
+                        has_atts = isinstance(curr_attachments, (list, tuple)) and bool(curr_attachments)
+                        has_embs = (isinstance(curr_embeds, (list, tuple)) and bool(curr_embeds)) or bool(extra_curr_embeds)
+                        if not already_refetched_current and not has_atts and not has_embs and curr_media_info["urls"]:
+                            await asyncio.sleep(EMBED_UNFURL_FALLBACK_DELAY)
+                            try:
+                                message = await message.channel.fetch_message(message.id)
+                            except Exception as e:
+                                print(f"Could not re-fetch message for embeds: {e}")
+
+                        # Extract images from current message
+                        current_images = await _extract_images_from_message(
+                            message,
+                            extra_embeds=extra_curr_embeds,
+                            **extract_img_kwargs,
+                        )
+                        if current_images:
+                            for img in current_images:
+                                if len(images) < MAX_IMAGES:
+                                    images.append(img)
+                            print(f"Extracted {len(current_images)} image(s) from current message by {message.author.name}")
+
+                            # If prompt was solely the media URL(s) that were extracted as images, clear it
+                            extracted_urls = {
+                                re.sub(r'[.,;:!?)]+$', '', img.get("source_url", ""))
+                                for img in current_images if img.get("source_url")
+                            }
+                            words = prompt.split()
+                            remaining_words = [w for w in words if re.sub(r'[.,;:!?)]+$', '', w) not in extracted_urls]
+                            if not remaining_words:
+                                prompt = ""
+
+                    # If prompt is solely URL(s) and we already extracted structured embed text for it, clear the bare URL
+                    if curr_embed_text and _is_urls_only_text(prompt):
+                        prompt = ""
+
+                    user_question = prompt.strip()
+
+                    # Assemble final prompt with reply context, forwarded caption, embedded text, and cached media summaries
+                    prompt_parts: List[str] = []
+                    if referenced_message is not None:
+                        context_str = _format_reply_context(
+                            ref_author_name=referenced_message.author.name,
+                            clean_ref_content=clean_ref_content,
+                            ref_embed_text=ref_embed_text,
+                            is_only_media_link=is_only_media_link,
+                            has_ref_images=bool(ref_images),
+                        )
+                        if context_str:
+                            prompt_parts.append(context_str)
+                            if clean_ref_content and not is_only_media_link:
+                                print(f"Added reply context from {referenced_message.author.name}")
+
+                    if forwarded_caption:
+                        prompt_parts.append(f"[Forwarded text: \"{forwarded_caption}\"]")
+
+                    if curr_embed_text:
+                        prompt_parts.append(f"[Embedded content in message:\n{curr_embed_text}]")
+
+                    cached_default_instruction: Optional[str] = None
+                    if self.video_processing_mode != VIDEO_MODE_OFF and not should_process_video and not videos and cached_videos:
+                        for cv in cached_videos:
+                            c_sum = cv.get("summary")
+                            if not isinstance(c_sum, str) or not c_sum.strip():
+                                continue
+                            c_lbl = cv.get("label") or cv.get("dedup_key") or "video"
+                            c_mode = cv.get("mode") or "analyzed"
+                            c_dur = cv.get("duration_seconds")
+                            dur_str = format_duration(c_dur) if isinstance(c_dur, (int, float)) and not isinstance(c_dur, bool) else "unknown duration"
+                            prompt_parts.append(
+                                f"[Cached summary from earlier analysis of video \"{c_lbl}\" ({c_mode}, {dur_str}):\n{c_sum.strip()}]"
+                            )
+                            used_cached_media = True
+                        if used_cached_media:
+                            q_words = [re.sub(r'[.,;:!?)]+$', '', w) for w in user_question.split()]
+                            if not q_words or all(is_youtube_url(w) or w in vid_url_set for w in q_words):
+                                user_question = ""
+                                cached_default_instruction = "Answer or summarize based on the cached video analysis above."
+
+                    if not should_process_audio and not audio and cached_audio:
+                        injected_audio_cache = False
+                        for ca in cached_audio:
+                            c_sum = ca.get("summary")
+                            if not isinstance(c_sum, str) or not c_sum.strip():
+                                continue
+                            c_lbl = ca.get("label") or ca.get("dedup_key") or "audio"
+                            c_dur = ca.get("duration_seconds")
+                            dur_str = format_duration(c_dur) if isinstance(c_dur, (int, float)) and not isinstance(c_dur, bool) else "unknown duration"
+                            prompt_parts.append(
+                                f"[Cached summary from earlier analysis of audio \"{c_lbl}\" ({dur_str}):\n{c_sum.strip()}]"
+                            )
+                            used_cached_media = True
+                            injected_audio_cache = True
+                        if injected_audio_cache:
+                            q_words = [re.sub(r'[.,;:!?)]+$', '', w) for w in user_question.split()]
+                            if not q_words or all(w in aud_url_set for w in q_words):
+                                user_question = ""
+                                if cached_default_instruction is None:
+                                    cached_default_instruction = "Answer or summarize based on the cached audio analysis above."
+
+                    if user_question:
+                        prompt_parts.append(user_question)
+                    elif cached_default_instruction:
+                        prompt_parts.append(cached_default_instruction)
+                    elif curr_embed_text or ref_embed_text:
+                        default_embed_instruction = (
+                            "Describe the image and respond to or summarize the embedded content above."
+                            if images
+                            else (
+                                "Summarize this video and highlight its key points."
+                                if videos
+                                else "Respond to or summarize the embedded content above."
                             )
                         )
+                        prompt_parts.append(default_embed_instruction)
+                    elif forwarded_caption:
+                        prompt_parts.append("Describe this image and comment on the forwarded message.")
 
-                    # If current message has URLs but no attachments or embeds yet (and wasn't already refetched), wait briefly for Discord to unfurl embeds
-                    curr_attachments = getattr(message, "attachments", None)
-                    curr_embeds = getattr(message, "embeds", None)
-                    has_atts = isinstance(curr_attachments, (list, tuple)) and bool(curr_attachments)
-                    has_embs = (isinstance(curr_embeds, (list, tuple)) and bool(curr_embeds)) or bool(extra_curr_embeds)
-                    if not already_refetched_current and not has_atts and not has_embs and curr_media_info["urls"]:
-                        await asyncio.sleep(EMBED_UNFURL_FALLBACK_DELAY)
-                        try:
-                            message = await message.channel.fetch_message(message.id)
-                        except Exception as e:
-                            print(f"Could not re-fetch message for embeds: {e}")
+                    prompt = "\n\n".join(prompt_parts)
 
-                    # Extract images from current message
-                    current_images = await _extract_images_from_message(message, extra_embeds=extra_curr_embeds)
-                    if current_images:
-                        for img in current_images:
-                            if len(images) < MAX_IMAGES:
-                                images.append(img)
-                        print(f"Extracted {len(current_images)} image(s) from current message by {message.author.name}")
+                    if not prompt and not images and not audio and not videos:
+                        if self.video_processing_mode == VIDEO_MODE_OFF and (
+                            curr_media_info.get("has_video_media") or ref_media_info.get("has_video_media")
+                        ):
+                            await status_msg.edit(
+                                content="🚫 **Video Processing Disabled**: Video processing is currently turned off by an administrator."
+                            )
+                        else:
+                            await status_msg.edit(content="You mentioned me, but didn't ask anything or provide an image! How can I help?")
+                        return
+                    elif not prompt and videos:
+                        prompt = "Summarize this video and highlight its key points."
+                    elif not prompt and audio:
+                        prompt = "Transcribe or summarize this audio clip and respond to its contents."
+                    elif not prompt and images:
+                        prompt = "Describe this image in detail and tell me what you observe."
 
-                        # If prompt was solely the media URL(s) that were extracted as images, clear it
-                        extracted_urls = {
-                            re.sub(r'[.,;:!?)]+$', '', img.get("source_url", ""))
-                            for img in current_images if img.get("source_url")
-                        }
-                        words = prompt.split()
-                        remaining_words = [w for w in words if re.sub(r'[.,;:!?)]+$', '', w) not in extracted_urls]
-                        if not remaining_words:
-                            prompt = ""
-
-                # If prompt is solely URL(s) and we already extracted structured embed text for it, clear the bare URL
-                if curr_embed_text and _is_urls_only_text(prompt):
-                    prompt = ""
-
-                user_question = prompt.strip()
-
-                # Assemble final prompt with reply context, forwarded caption, and embedded text
-                prompt_parts: List[str] = []
-                if referenced_message is not None:
-                    context_str = _format_reply_context(
-                        ref_author_name=referenced_message.author.name,
-                        clean_ref_content=clean_ref_content,
-                        ref_embed_text=ref_embed_text,
-                        is_only_media_link=is_only_media_link,
-                        has_ref_images=bool(ref_images),
-                    )
-                    if context_str:
-                        prompt_parts.append(context_str)
-                        if clean_ref_content and not is_only_media_link:
-                            print(f"Added reply context from {referenced_message.author.name}")
-
-                if forwarded_caption:
-                    prompt_parts.append(f"[Forwarded text: \"{forwarded_caption}\"]")
-
-                if curr_embed_text:
-                    prompt_parts.append(f"[Embedded content in message:\n{curr_embed_text}]")
-
-                if user_question:
-                    prompt_parts.append(user_question)
-                elif curr_embed_text or ref_embed_text:
-                    default_embed_instruction = (
-                        "Describe the image and respond to or summarize the embedded content above."
-                        if images
-                        else "Respond to or summarize the embedded content above."
-                    )
-                    prompt_parts.append(default_embed_instruction)
-                elif forwarded_caption:
-                    prompt_parts.append("Describe this image and comment on the forwarded message.")
-
-                prompt = "\n\n".join(prompt_parts)
-
-                if not prompt and not images:
-                    await status_msg.edit(content="You mentioned me, but didn't ask anything or provide an image! How can I help?")
-                    return
-                elif not prompt and images:
-                    prompt = "Describe this image in detail and tell me what you observe."
-
-                # Check final assembled prompt for banned words
-                if self.contains_banned_word(prompt):
-                    await status_msg.edit(content="I'm sorry, but your message contains inappropriate language and cannot be processed.")
-                    print(f"Rejected prompt from {message.author.name} due to banned word.")
-                    return
-
-                # Update status with image count details if images were extracted
-                if images:
-                    img_text = "image" if len(images) == 1 else f"{len(images)} images"
-                    await status_msg.edit(content=f"🖼️ **Analyzing {img_text}...** Please hold on, vision models may take a bit longer to process.")
-                elif not (routing_decision and routing_decision.needs_web_search):
-                    await status_msg.edit(content="⏳ Generating response...")
-
-                async def update_status(text: str):
-                    if status_msg:
-                        try:
-                            await status_msg.edit(content=text)
-                        except Exception as e:
-                            print(f"Error editing status message: {e}")
-
-                prompt_log = prompt if len(prompt) <= 100 else f"{prompt[:100]}..."
-                image_log = f" [with {len(images)} image(s)]" if images else ""
-                print(f"Received prompt from {message.author.name}: '{prompt_log}'{image_log}")
-                
-                current_system_prompt = self.system_prompt
-                current_prompt_name = self.prompt_name
-                if self.random_mode:
-                    available_prompts = list(self.prompts.items())
-                    if available_prompts:
-                        chosen_name, chosen_prompt = random.choice(available_prompts)
-                        self.last_random_prompt = chosen_prompt
-                        self.last_random_prompt_name = chosen_name
-                        current_system_prompt = chosen_prompt
-                        current_prompt_name = chosen_name
-                        print(f"Random mode ON. Using prompt '{chosen_name}': {chosen_prompt[:60]}...")
-                    else:
-                        print("Random mode ON, but no prompts are available. Using default.")
-
-                resp_metadata = {}
-                llm_response = await get_llm_response(
-                    prompt,
-                    current_system_prompt,
-                    thinking_enabled=self.thinking_enabled,
-                    history=history,
-                    grounding=self.grounding_mode,
-                    status_callback=update_status,
-                    provider=self.llm_provider,
-                    model=self.gemini_model if self.llm_provider == "GEMINI" else None,
-                    images=images if images else None,
-                    metadata=resp_metadata,
-                    temperature=self.temperature,
-                    fallback_model=self.gemini_fallback_model if self.llm_provider == "GEMINI" else None,
-                    timeout=self.gemini_timeout if self.llm_provider == "GEMINI" else None,
-                    fallback_timeout=self.gemini_fallback_timeout if self.llm_provider == "GEMINI" else None,
-                    routing_decision=routing_decision
-                )
-
-                if llm_response:
-                    api_calls = [
-                        dict(c)
-                        for c in (resp_metadata.get("api_calls") or [])
-                        if isinstance(c, dict)
-                    ]
-                    dec_records = getattr(routing_decision, "usage_records", None) if routing_decision is not None else None
-                    if dec_records and not any(c.get("stage") == "decision" for c in api_calls):
-                        api_calls = [dict(c) for c in dec_records if isinstance(c, dict)] + api_calls
-                    cost_summary = summarize_request_cost(api_calls)
-
-                    # Record details for /info and /cost commands regarding this last response generated
-                    self.last_response_info = {
-                        "provider": resp_metadata.get("provider", self.llm_provider),
-                        "model": resp_metadata.get("model", self.gemini_model if self.llm_provider == "GEMINI" else "local-model"),
-                        "temperature": resp_metadata.get("temperature", self.temperature),
-                        "grounding_mode": self.grounding_mode,
-                        "grounding_resolved_mode": resp_metadata.get("grounding_resolved_mode", self.grounding_mode),
-                        "grounding_enabled": self.grounding_enabled,
-                        "grounding_used": resp_metadata.get("grounding_used", False),
-                        "system_prompt": current_system_prompt,
-                        "prompt_name": current_prompt_name,
-                        "random_mode": self.random_mode,
-                        "image_processing_used": bool(images and len(images) > 0),
-                        "fallback_used": resp_metadata.get("fallback_used", False),
-                        "fallback_model": resp_metadata.get("fallback_model"),
-                        "fallback_reason": resp_metadata.get("fallback_reason"),
-                        "primary_retries": resp_metadata.get("primary_retries", 0),
-                        "primary_model": resp_metadata.get("primary_model"),
-                        "decision_used": routing_decision is not None,
-                        "decision_model": resp_metadata.get("decision_model") or (routing_decision.decision_model_used if routing_decision else self.gemini_decision_model),
-                        "decision_provider": resp_metadata.get("decision_provider") or (routing_decision.decision_provider if routing_decision else None),
-                        "decision_fallback_used": resp_metadata.get("decision_fallback_used", routing_decision.decision_fallback_used if routing_decision else False),
-                        "decision_fallback_reason": resp_metadata.get("decision_fallback_reason") or (routing_decision.decision_fallback_reason if routing_decision else None),
-                        "decision_web_search": resp_metadata.get("decision_web_search", routing_decision.needs_web_search if routing_decision else None),
-                        "decision_image_processing": resp_metadata.get("decision_image_processing", routing_decision.needs_image_processing if routing_decision else None),
-                        "google_search_queries": resp_metadata.get("google_search_queries"),
-                        "web_search_queries": resp_metadata.get("web_search_queries"),
-                        "web_search_pages_read": resp_metadata.get("web_search_pages_read", 0),
-                        "api_calls": api_calls,
-                        "cost_summary": cost_summary,
-                    }
-
-                    # If this is an error reported from the LLM provider, show it directly without saving to history
-                    if llm_response.startswith("⚠️"):
-                        print(f"Reporting LLM error to user: {llm_response}")
-                        await status_msg.edit(content=llm_response)
+                    # Check final assembled prompt for banned words
+                    if self.contains_banned_word(prompt):
+                        await status_msg.edit(content="I'm sorry, but your message contains inappropriate language and cannot be processed.")
+                        print(f"Rejected prompt from {message.author.name} due to banned word.")
                         return
 
-                    # Check AI's response for banned words
-                    if self.contains_banned_word(llm_response):
-                        await status_msg.edit(content="I'm sorry, the generated response contained inappropriate content and has been blocked.")
-                        print("Blocked an AI response due to a banned word.")
-                        return
-                    
-                    # Add the user's prompt and the AI's response to the history
-                    history_prompt = prompt
-                    if images:
-                        history_prompt = f"{prompt}\n[Attached {len(images)} image(s)]"
+                    # Update status with media details
+                    if videos:
+                        if effective_video_mode == VIDEO_MODE_TRANSCRIPT_ONLY:
+                            mode_label = "transcript-only"
+                        elif effective_video_mode == VIDEO_MODE_AUDIO_ONLY:
+                            mode_label = "audio-only"
+                        else:
+                            mode_label = "agentic"
+                        await status_msg.edit(content=f"🎬 **Analyzing video ({mode_label})...** Please hold on, video processing can take a bit longer.")
+                    elif audio:
+                        aud_text = "audio clip" if len(audio) == 1 else f"{len(audio)} audio clips"
+                        await status_msg.edit(content=f"🎧 **Analyzing {aud_text}...** Please hold on.")
+                    elif images:
+                        img_text = "image" if len(images) == 1 else f"{len(images)} images"
+                        await status_msg.edit(content=f"🖼️ **Analyzing {img_text}...** Please hold on, vision models may take a bit longer to process.")
+                    elif not (routing_decision and routing_decision.needs_web_search):
+                        await status_msg.edit(content="⏳ Generating response...")
 
-                    history.append({"role": "user", "content": history_prompt})
-                    history.append({"role": "assistant", "content": llm_response})
-                    
-                    # Keep the history to a manageable size
-                    if len(history) > self.max_history * 2: # Each interaction is 2 messages
-                        self.message_history[channel_id] = history[-(self.max_history * 2):]
-
-                    # Append notice if system prompt was altered from default or random mode is on
-                    discord_response = consolidate_source_citations(llm_response)
-                    if (current_prompt_name and current_prompt_name.lower() != "default") or self.random_mode:
-                        random_suffix = " (random)" if self.random_mode else ""
-                        discord_response = f"{discord_response.rstrip()}\n-# System prompt: {current_prompt_name}{random_suffix}"
-
-                    # Append notice if fallback model was used
-                    if resp_metadata.get("fallback_used"):
-                        used_fallback = resp_metadata.get("fallback_model") or self.gemini_fallback_model
-                        fb_reason = resp_metadata.get("fallback_reason")
-                        reason_suffix = f" ({fb_reason})" if fb_reason else ""
-                        discord_response = f"{discord_response.rstrip()}\n-# Fallback model used: {used_fallback}{reason_suffix}"
-
-                    # Determine profile picture and username for current prompt
-                    profile = self.get_prompt_profile(current_prompt_name)
-                    avatar_url = profile.get("avatar_url")
-                    webhook_username = profile.get("username")
-
-                    if not webhook_username and self.user:
-                        webhook_username = self.user.display_name or self.user.name
-
-                    if not avatar_url and self.user and hasattr(self.user, "display_avatar") and self.user.display_avatar:
-                        avatar_url = self.user.display_avatar.url
-
-                    sent_via_webhook = await self.send_via_webhook(
-                        channel=message.channel,
-                        content=discord_response,
-                        username=webhook_username,
-                        avatar_url=avatar_url,
-                        prompt_name=current_prompt_name
-                    )
-
-                    if sent_via_webhook:
+                    async def update_status(text: str):
                         if status_msg:
                             try:
-                                await status_msg.delete()
-                            except Exception:
-                                pass
-                    else:
-                        if status_msg:
-                            if len(discord_response) > 2000:
-                                parts = chunk_discord_message(discord_response, max_len=2000)
-                                await status_msg.edit(content=parts[0])
-                                for part in parts[1:]:
-                                    await message.channel.send(part)
-                            else:
-                                await status_msg.edit(content=discord_response)
+                                await status_msg.edit(content=text)
+                            except Exception as e:
+                                print(f"Error editing status message: {e}")
+
+                    prompt_log = prompt if len(prompt) <= 100 else f"{prompt[:100]}..."
+                    media_logs: List[str] = []
+                    if images:
+                        media_logs.append(f"{len(images)} image(s)")
+                    if audio:
+                        media_logs.append(f"{len(audio)} audio")
+                    if videos:
+                        media_logs.append(f"{len(videos)} video(s)")
+                    media_suffix = f" [with {', '.join(media_logs)}]" if media_logs else ""
+                    print(f"Received prompt from {message.author.name}: '{prompt_log}'{media_suffix}")
+
+                    current_system_prompt = self.system_prompt
+                    current_prompt_name = self.prompt_name
+                    if self.random_mode:
+                        available_prompts = list(self.prompts.items())
+                        if available_prompts:
+                            chosen_name, chosen_prompt = random.choice(available_prompts)
+                            self.last_random_prompt = chosen_prompt
+                            self.last_random_prompt_name = chosen_name
+                            current_system_prompt = chosen_prompt
+                            current_prompt_name = chosen_name
+                            print(f"Random mode ON. Using prompt '{chosen_name}': {chosen_prompt[:60]}...")
                         else:
-                            if len(discord_response) > 2000:
-                                parts = chunk_discord_message(discord_response, max_len=2000)
-                                for part in parts:
-                                    await message.channel.send(part)
-                            else:
-                                await message.channel.send(discord_response)
-                else:
-                    await status_msg.edit(content="⚠️ No response was received from the model.")
-            
+                            print("Random mode ON, but no prompts are available. Using default.")
+
+                    llm_kwargs: Dict[str, Any] = {
+                        "thinking_enabled": self.thinking_enabled,
+                        "history": history,
+                        "grounding": self.grounding_mode,
+                        "status_callback": update_status,
+                        "provider": self.llm_provider,
+                        "model": self.gemini_model if self.llm_provider == "GEMINI" else None,
+                        "images": images if images else None,
+                        "metadata": resp_metadata,
+                        "temperature": self.temperature,
+                        "fallback_model": self.gemini_fallback_model if self.llm_provider == "GEMINI" else None,
+                        "timeout": self.gemini_timeout if self.llm_provider == "GEMINI" else None,
+                        "fallback_timeout": self.gemini_fallback_timeout if self.llm_provider == "GEMINI" else None,
+                        "routing_decision": routing_decision,
+                    }
+                    if audio or videos:
+                        llm_kwargs["model"] = self.get_effective_media_model()
+                        llm_kwargs["audio"] = audio if audio else None
+                        llm_kwargs["videos"] = videos if videos else None
+                        llm_kwargs["video_mode"] = effective_video_mode if videos else None
+
+                    llm_response = await get_llm_response(
+                        prompt,
+                        current_system_prompt,
+                        **llm_kwargs,
+                    )
+
+                    if resp_metadata.get("agentic_fallback_required"):
+                        pending_files: List[str] = []
+                        for fn in list(temp_gemini_files) + list(resp_metadata.get("pending_gemini_files") or []):
+                            if fn and fn not in pending_files:
+                                pending_files.append(fn)
+                        view = VideoFallbackView(
+                            bot=self,
+                            channel=message.channel,
+                            author_id=message.author.id,
+                            status_msg=status_msg,
+                            prompt=prompt,
+                            history=history,
+                            current_system_prompt=current_system_prompt,
+                            current_prompt_name=current_prompt_name,
+                            images=images,
+                            audio=audio,
+                            videos=videos,
+                            routing_decision=routing_decision,
+                            fallback_info=resp_metadata["agentic_fallback_required"],
+                            pending_gemini_files=pending_files,
+                        )
+                        handed_off_to_view = True
+                        prompt_text = llm_response or "⚠️ Agentic Video Mode is unavailable for this request."
+                        try:
+                            await status_msg.edit(content=prompt_text, view=view)
+                        except TypeError:
+                            await status_msg.edit(content=prompt_text)
+                        return
+
+                    await self._finalize_and_deliver_response(
+                        channel=message.channel,
+                        author_id=message.author.id,
+                        status_msg=status_msg,
+                        prompt=prompt,
+                        llm_response=llm_response,
+                        resp_metadata=resp_metadata,
+                        routing_decision=routing_decision,
+                        current_system_prompt=current_system_prompt,
+                        current_prompt_name=current_prompt_name,
+                        images=images,
+                        audio=audio,
+                        videos=videos,
+                        budget_downgraded=budget_downgraded,
+                        used_cached_media=used_cached_media,
+                    )
+                finally:
+                    if media_guard_active:
+                        self._active_media_users.discard(message.author.id)
+                    if not handed_off_to_view:
+                        cleanup_list: List[str] = []
+                        for fn in list(temp_gemini_files) + list(resp_metadata.get("pending_gemini_files") or []):
+                            if fn and fn not in cleanup_list:
+                                cleanup_list.append(fn)
+                        if cleanup_list:
+                            await self._cleanup_gemini_files(cleanup_list)
+
             except Exception as e:
                 print(f"An error occurred while processing a message: {e}")
                 if status_msg:
@@ -2540,6 +4667,35 @@ async def setprompt_autocomplete(interaction: discord.Interaction, current: str)
     ]
     return choices[:25]
 
+def _format_video_audio_info(bot: Any, guild: Any) -> str:
+    media_model = bot.get_effective_media_model()
+    media_override = " *(override)*" if getattr(bot, "gemini_video_model", None) else ""
+    media_agentic = "✅" if model_supports_agentic_video(media_model) else "❌"
+    fb_agentic = "✅" if model_supports_agentic_video(bot.gemini_fallback_model) else "❌"
+    role_str = bot._get_video_role_display(guild)
+    cache_cnt = len(getattr(bot, "_media_cache", {}) or {})
+    budget = bot.get_budget_status()
+    budget_bits: List[str] = []
+    if budget["daily_limit"] > 0:
+        budget_bits.append(f"Daily `{format_usd(budget['daily_spent'])}/{format_usd(budget['daily_limit'])}`")
+    if budget["monthly_limit"] > 0:
+        budget_bits.append(f"Monthly `{format_usd(budget['monthly_spent'])}/{format_usd(budget['monthly_limit'])}`")
+    budget_str = " | ".join(budget_bits) if budget_bits else "Unlimited"
+    if budget["is_exceeded"]:
+        budget_str += " *(paused)*"
+    elif budget["is_warning"]:
+        budget_str += " *(saver)*"
+    return (
+        f"Mode: `{format_video_mode(bot.video_processing_mode)}` | "
+        f"Media Model: `{media_model}`{media_override} (Agentic: {media_agentic} / Fallback: {fb_agentic})\n"
+        f"Max Duration — Local: `{format_duration(bot.video_local_max_duration)}` | "
+        f"External: `{format_duration(bot.video_external_max_duration)}` | "
+        f"Audio: `{format_duration(bot.audio_max_duration)}`\n"
+        f"Role: {role_str} | Daily Limits — Video: `{bot.video_daily_limit}/user` | Audio: `{bot.audio_daily_limit}/user` | Cooldown: `{bot.video_cooldown_seconds}s`\n"
+        f"Cache: `{cache_cnt}` cached | Budget: {budget_str}"
+    )
+
+
 @app_commands.command(name="info", description="Shows details about the last generated response and bot configuration.")
 async def info_command(interaction: discord.Interaction):
     bot = interaction.client
@@ -2583,6 +4739,24 @@ async def info_command(interaction: discord.Interaction):
         embed.add_field(name="🌍 Grounding Setting", value=f"**{grounding_on}**", inline=True)
         embed.add_field(name="🔍 Grounding Used", value=f"**{grounding_used}**", inline=True)
         embed.add_field(name="🖼️ Image Processing Used", value=f"**{image_used}**", inline=True)
+        vid_used_flag = bool(info.get("video_processing_used"))
+        aud_used_flag = bool(info.get("audio_processing_used"))
+        if vid_used_flag or aud_used_flag:
+            av_bits: List[str] = []
+            if vid_used_flag:
+                v_mode = info.get("video_processing_mode")
+                v_mode_lbl = format_video_mode(v_mode) if v_mode else "Yes"
+                v_dur = info.get("video_duration_seconds")
+                v_dur_txt = f", {format_duration(v_dur)}" if isinstance(v_dur, (int, float)) and not isinstance(v_dur, bool) else ""
+                av_bits.append(f"Video (**{v_mode_lbl}**{v_dur_txt})")
+            if aud_used_flag:
+                a_dur = info.get("audio_duration_seconds")
+                a_dur_txt = f" ({format_duration(a_dur)})" if isinstance(a_dur, (int, float)) and not isinstance(a_dur, bool) else ""
+                av_bits.append(f"Audio (**Yes**{a_dur_txt})")
+            av_used_str = " | ".join(av_bits)
+        else:
+            av_used_str = "**No**"
+        embed.add_field(name="🎬 Audio/Video Processing Used", value=av_used_str, inline=True)
         dec_model = info.get("decision_model") or bot.gemini_decision_model
         if info.get("decision_fallback_used"):
             dec_fb_reason = info.get("decision_fallback_reason")
@@ -2592,10 +4766,17 @@ async def info_command(interaction: discord.Interaction):
         embed.add_field(name="🧭 Decision Model", value=f"`{dec_model}`{dec_fb_suffix}", inline=True)
         dec_ws = info.get("decision_web_search")
         dec_img = info.get("decision_image_processing")
-        if dec_ws is not None or dec_img is not None:
+        dec_vid = info.get("decision_video_processing")
+        dec_aud = info.get("decision_audio_processing")
+        if dec_ws is not None or dec_img is not None or dec_vid is not None or dec_aud is not None:
             ws_label = "Yes" if dec_ws else "No"
             img_label = "Yes" if dec_img else "No"
-            embed.add_field(name="🧭 Decision Routing", value=f"Search: **{ws_label}** | Images: **{img_label}**", inline=True)
+            routing_str = f"Search: **{ws_label}** | Images: **{img_label}**"
+            if dec_vid is not None:
+                routing_str += f" | Video: **{'Yes' if dec_vid else 'No'}**"
+            if dec_aud is not None:
+                routing_str += f" | Audio: **{'Yes' if dec_aud else 'No'}**"
+            embed.add_field(name="🧭 Decision Routing", value=routing_str, inline=True)
         if provider_val == "GEMINI":
             fb_model = info.get("fallback_model") or bot.gemini_fallback_model
             embed.add_field(name="🛡️ Fallback Model", value=f"`{fb_model}`", inline=True)
@@ -2610,6 +4791,12 @@ async def info_command(interaction: discord.Interaction):
                 f"Thinking: `{bot.image_gen_thinking_level}`\n"
                 f"Role: {img_role_str} | Daily Limit: `{bot.image_gen_daily_limit}/user`"
             ),
+            inline=False,
+        )
+
+        embed.add_field(
+            name="🎬 Video & Audio",
+            value=_format_video_audio_info(bot, getattr(interaction, "guild", None)),
             inline=False,
         )
 
@@ -2634,6 +4821,7 @@ async def info_command(interaction: discord.Interaction):
         embed.add_field(name="🌍 Grounding Setting", value=f"**{grounding_on}**", inline=True)
         embed.add_field(name="🔍 Grounding Used", value="*N/A (No responses yet)*", inline=True)
         embed.add_field(name="🖼️ Image Processing Used", value="*N/A (No responses yet)*", inline=True)
+        embed.add_field(name="🎬 Audio/Video Processing Used", value="*N/A (No responses yet)*", inline=True)
         embed.add_field(name="🧭 Decision Model", value=f"`{bot.gemini_decision_model}`", inline=True)
         if provider_val == "GEMINI":
             embed.add_field(name="🛡️ Fallback Model", value=f"`{bot.gemini_fallback_model}`", inline=True)
@@ -2648,6 +4836,12 @@ async def info_command(interaction: discord.Interaction):
                 f"Thinking: `{bot.image_gen_thinking_level}`\n"
                 f"Role: {img_role_str} | Daily Limit: `{bot.image_gen_daily_limit}/user`"
             ),
+            inline=False,
+        )
+
+        embed.add_field(
+            name="🎬 Video & Audio",
+            value=_format_video_audio_info(bot, getattr(interaction, "guild", None)),
             inline=False,
         )
 
@@ -2680,9 +4874,35 @@ def build_cost_embed(info: Optional[Dict[str, Any]]) -> discord.Embed:
     if not summary:
         summary = summarize_request_cost(api_calls)
 
+    inp = summary["input"]
+    out = summary["output"]
+    vid_modes = inp.get("video_processing_modes") or []
+    effective_vid_mode = info.get("video_processing_mode") or (vid_modes[0] if vid_modes else None)
+    has_video_media = bool(
+        info.get("video_processing_used")
+        or inp.get("input_video_count", 0) > 0
+        or inp.get("video_tokens", 0) > 0
+    )
+    has_audio_media = bool(
+        info.get("audio_processing_used")
+        or inp.get("input_audio_count", 0) > 0
+        or inp.get("audio_tokens", 0) > 0
+    )
+    has_av_media = has_video_media or has_audio_media
+    is_agentic_video = has_video_media and effective_vid_mode == VIDEO_MODE_AGENTIC
+
     is_img_gen = bool(info.get("image_generation_used") or summary["image_generation"]["used"])
     if is_img_gen:
         req_kind = "Image Edit" if info.get("image_generation_mode") == "edit" else "Image Generation"
+    elif has_video_media:
+        if effective_vid_mode == VIDEO_MODE_TRANSCRIPT_ONLY:
+            req_kind = "Video Analysis (Transcript-Only)"
+        elif effective_vid_mode == VIDEO_MODE_AUDIO_ONLY:
+            req_kind = "Video Analysis (Audio-Only)"
+        else:
+            req_kind = "Video Analysis (Agentic)"
+    elif has_audio_media:
+        req_kind = "Audio Analysis"
     else:
         req_kind = "Chat Response"
 
@@ -2745,8 +4965,7 @@ def build_cost_embed(info: Optional[Dict[str, Any]]) -> discord.Embed:
         dec_value = f"Not used{not_used_note} — **$0.00**"
     embed.add_field(name="🧭 Decision Model", value=dec_value[:1024], inline=False)
 
-    # 2. Input (Prompt & Images)
-    inp = summary["input"]
+    # 2. Input (Prompt & Images / Media)
     inp_lines: List[str] = []
     if inp["input_image_count"] > 0 and not inp["has_modality_split"] and inp["text_tokens"] > 0:
         img_label = "image" if inp["input_image_count"] == 1 else "images"
@@ -2759,24 +4978,50 @@ def build_cost_embed(info: Optional[Dict[str, Any]]) -> discord.Embed:
         if inp["image_tokens"] > 0:
             img_cnt_note = f" ({inp['input_image_count']} img)" if inp["input_image_count"] > 0 else ""
             inp_lines.append(f"Image Input{img_cnt_note}: `{inp['image_tokens']:,}` tok — {format_usd(inp['image_cost'])}")
-    if inp["other_media_tokens"] > 0:
+    vid_tok = inp.get("video_tokens", 0)
+    aud_tok = inp.get("audio_tokens", 0)
+    if vid_tok > 0:
+        vid_cnt = inp.get("input_video_count", 0)
+        v_meta_bits: List[str] = []
+        if vid_cnt > 0:
+            v_meta_bits.append(f"{vid_cnt} video{'s' if vid_cnt != 1 else ''}")
+        if effective_vid_mode:
+            v_meta_bits.append(effective_vid_mode)
+        v_dur = info.get("video_duration_seconds")
+        if isinstance(v_dur, (int, float)) and not isinstance(v_dur, bool) and v_dur > 0:
+            v_meta_bits.append(format_duration(v_dur))
+        v_note = f" ({', '.join(v_meta_bits)})" if v_meta_bits else ""
+        inp_lines.append(f"Video Input{v_note}: `{vid_tok:,}` tok — {format_usd(inp.get('video_cost', 0.0))}")
+    if aud_tok > 0:
+        aud_cnt = inp.get("input_audio_count", 0)
+        a_meta_bits: List[str] = []
+        if aud_cnt > 0:
+            a_meta_bits.append(f"{aud_cnt} clip{'s' if aud_cnt != 1 else ''}")
+        a_dur = info.get("audio_duration_seconds")
+        if isinstance(a_dur, (int, float)) and not isinstance(a_dur, bool) and a_dur > 0:
+            a_meta_bits.append(format_duration(a_dur))
+        a_note = f" ({', '.join(a_meta_bits)})" if a_meta_bits else ""
+        inp_lines.append(f"Audio Input{a_note}: `{aud_tok:,}` tok — {format_usd(inp.get('audio_cost', 0.0))}")
+    if vid_tok == 0 and aud_tok == 0 and inp["other_media_tokens"] > 0:
         inp_lines.append(f"Audio/Video Input: `{inp['other_media_tokens']:,}` tok — {format_usd(inp['other_media_cost'])}")
     if inp["cached_tokens"] > 0:
         inp_lines.append(f"Cached Input: `{inp['cached_tokens']:,}` tok — {format_usd(inp['cached_cost'])}")
     if inp["tool_use_tokens"] > 0:
-        inp_lines.append(f"Tool-use Prompt: `{inp['tool_use_tokens']:,}` tok — {format_usd(inp['tool_use_cost'])}")
+        tu_label = "Agentic Video / Tool-use Input" if is_agentic_video else "Tool-use Prompt"
+        inp_lines.append(f"{tu_label}: `{inp['tool_use_tokens']:,}` tok — {format_usd(inp['tool_use_cost'])}")
     inp_subtotal_str = format_usd(inp["total_cost"])
     if len(inp_lines) > 1:
         inp_lines.append(f"Subtotal: **{inp_subtotal_str}**")
     else:
         inp_lines[0] = inp_lines[0].replace(f"— {inp_subtotal_str}", f"— **{inp_subtotal_str}**")
-    embed.add_field(name="📥 Input (Prompt & Images)", value="\n".join(inp_lines)[:1024], inline=False)
+    inp_field_name = "📥 Input (Prompt & Media)" if has_av_media else "📥 Input (Prompt & Images)"
+    embed.add_field(name=inp_field_name, value="\n".join(inp_lines)[:1024], inline=False)
 
     # 3. Output Response
-    out = summary["output"]
     out_lines = [f"Text Output: `{out['text_tokens']:,}` tok — {format_usd(out['text_cost'])}"]
     if out["thoughts_tokens"] > 0:
-        out_lines.append(f"Thinking Output: `{out['thoughts_tokens']:,}` tok — {format_usd(out['thoughts_cost'])}")
+        nav_note = " *(incl. video navigation)*" if is_agentic_video else ""
+        out_lines.append(f"Thinking Output{nav_note}: `{out['thoughts_tokens']:,}` tok — {format_usd(out['thoughts_cost'])}")
     out_subtotal_str = format_usd(out["total_cost"])
     if len(out_lines) > 1:
         out_lines.append(f"Subtotal: **{out_subtotal_str}**")
@@ -3350,6 +5595,356 @@ async def imagine_command(
     if not ok and err_msg:
         await interaction.followup.send(content=err_msg, ephemeral=True)
 
+@app_commands.command(name="videomode", description="Set how the bot processes video inputs (Admin only).")
+@app_commands.describe(mode="Video processing mode (full static video is never used).")
+@app_commands.choices(mode=[
+    app_commands.Choice(name="Agentic Mode (Default - Smart Video)", value=VIDEO_MODE_AGENTIC),
+    app_commands.Choice(name="Audio Only (Cost Saver)", value=VIDEO_MODE_AUDIO_ONLY),
+    app_commands.Choice(name="Transcript Only (Ultra Cost Saver)", value=VIDEO_MODE_TRANSCRIPT_ONLY),
+    app_commands.Choice(name="Off (Disabled)", value=VIDEO_MODE_OFF),
+])
+@app_commands.default_permissions(administrator=True)
+async def video_mode_command(interaction: discord.Interaction, mode: app_commands.Choice[str]):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    raw_val = mode.value if hasattr(mode, "value") else mode
+    selected = normalize_video_mode(raw_val)
+    bot.video_processing_mode = selected
+    bot.save_settings()
+
+    effective_model = bot.get_effective_media_model()
+    msg = f"✅ Video processing mode updated to **{format_video_mode(selected)}** (`{selected}`)."
+    if selected == VIDEO_MODE_AGENTIC and not model_supports_agentic_video(effective_model):
+        msg += (
+            f"\n⚠️ Note: Active media model `{effective_model}` does **not** support Agentic Video Mode. "
+            "When a video is sent, users will be prompted to use **Transcript Only** or **Audio Only** (or switch with `/videomodel` to a supported model like `gemini-4-hydrogen` / `gemini-3.5-flash-lite`)."
+        )
+    elif selected == VIDEO_MODE_TRANSCRIPT_ONLY:
+        msg += "\nOnly the video transcript (`contentLayers: [\"TRANSCRIPT\"]`) will be processed, billed as text tokens. Timestamp clipping is also supported."
+    elif selected == VIDEO_MODE_OFF:
+        msg += "\nVideo inputs will be skipped/rejected. Standalone audio files remain available."
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@app_commands.command(name="videomodel", description="View or set a dedicated Gemini model override for audio/video requests (Admin only).")
+@app_commands.describe(model="Gemini model for audio/video (use 'default' to follow /model).")
+@app_commands.default_permissions(administrator=True)
+async def video_model_command(interaction: discord.Interaction, model: Optional[str] = None):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    if model is None or not model.strip():
+        eff = bot.get_effective_media_model()
+        agentic_flag = "✅" if model_supports_agentic_video(eff) else "❌"
+        override_note = f"override: `{bot.gemini_video_model}`" if bot.gemini_video_model else f"default (follows `/model`: `{bot.gemini_model}`)"
+        await interaction.response.send_message(
+            f"Current audio/video model: **`{eff}`** ({override_note})\n"
+            f"- Agentic Video support: {agentic_flag}\n"
+            f"-# Use `/videomodel default` to follow the active chat model.",
+            ephemeral=True,
+        )
+        return
+
+    clean = model.strip()
+    if clean.lower() in ("default", "auto", "clear", "none"):
+        bot.gemini_video_model = None
+        bot.save_settings()
+        eff = bot.get_effective_media_model()
+        agentic_flag = "✅" if model_supports_agentic_video(eff) else "❌"
+        await interaction.response.send_message(
+            f"✅ Dedicated audio/video model cleared. Now following active `/model` (`{eff}`, Agentic: {agentic_flag}).",
+            ephemeral=True,
+        )
+        return
+
+    bot.gemini_video_model = clean
+    bot.save_settings()
+    agentic_flag = "✅" if model_supports_agentic_video(clean) else "❌"
+    msg = (
+        f"✅ Dedicated audio/video model set to **`{clean}`** (Agentic Video support: {agentic_flag}).\n"
+        f"-# Regular chat messages continue using `{bot.gemini_model}`."
+    )
+    if bot.video_processing_mode == VIDEO_MODE_AGENTIC and not model_supports_agentic_video(clean):
+        msg += (
+            f"\n⚠️ Note: `{clean}` does **not** support Agentic Video Mode. "
+            "Users will be prompted to use **Transcript Only** or **Audio Only** unless you switch `/videomode`."
+        )
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@video_model_command.autocomplete("model")
+async def video_model_autocomplete(interaction: discord.Interaction, current: str) -> List[app_commands.Choice[str]]:
+    needle = (current or "").lower()
+    candidates = ["default"] + list(POPULAR_GEMINI_VIDEO_MODELS)
+    choices: List[app_commands.Choice[str]] = []
+    for name in candidates:
+        if needle in name.lower():
+            label = "default (follow /model)" if name == "default" else name
+            choices.append(app_commands.Choice(name=label, value=name))
+    return choices[:25]
+
+
+@app_commands.command(name="videoduration", description="View or set maximum duration limits for local videos, external videos, and audio (Admin only).")
+@app_commands.describe(
+    local_seconds="Max duration for uploaded/direct videos in seconds (10 - 3600).",
+    external_seconds="Max duration for YouTube videos in seconds (10 - 7200).",
+    audio_seconds="Max total duration for audio clips/voice messages in seconds (10 - 3600).",
+)
+@app_commands.default_permissions(administrator=True)
+async def video_duration_command(
+    interaction: discord.Interaction,
+    local_seconds: Optional[int] = None,
+    external_seconds: Optional[int] = None,
+    audio_seconds: Optional[int] = None,
+):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    if local_seconds is None and external_seconds is None and audio_seconds is None:
+        await interaction.response.send_message(
+            f"Current max media durations:\n"
+            f"- Local/direct videos: `{format_duration(bot.video_local_max_duration)}` (`{bot.video_local_max_duration}s`)\n"
+            f"- External (YouTube) videos: `{format_duration(bot.video_external_max_duration)}` (`{bot.video_external_max_duration}s`)\n"
+            f"- Audio clips (total/request): `{format_duration(bot.audio_max_duration)}` (`{bot.audio_max_duration}s`)",
+            ephemeral=True,
+        )
+        return
+
+    updates: List[str] = []
+    if local_seconds is not None:
+        if local_seconds < 10 or local_seconds > 3600:
+            await interaction.response.send_message("❌ `local_seconds` must be between 10 and 3600.", ephemeral=True)
+            return
+        bot.video_local_max_duration = local_seconds
+        updates.append(f"Local videos: `{format_duration(local_seconds)}` (`{local_seconds}s`)")
+
+    if external_seconds is not None:
+        if external_seconds < 10 or external_seconds > 7200:
+            await interaction.response.send_message("❌ `external_seconds` must be between 10 and 7200.", ephemeral=True)
+            return
+        bot.video_external_max_duration = external_seconds
+        updates.append(f"External (YouTube) videos: `{format_duration(external_seconds)}` (`{external_seconds}s`)")
+
+    if audio_seconds is not None:
+        if audio_seconds < 10 or audio_seconds > 3600:
+            await interaction.response.send_message("❌ `audio_seconds` must be between 10 and 3600.", ephemeral=True)
+            return
+        bot.audio_max_duration = audio_seconds
+        updates.append(f"Audio clips: `{format_duration(audio_seconds)}` (`{audio_seconds}s`)")
+
+    bot.save_settings()
+    await interaction.response.send_message(
+        "✅ Media duration limits updated:\n" + "\n".join(f"- {u}" for u in updates),
+        ephemeral=True,
+    )
+
+
+@app_commands.command(name="videolimit", description="View or set daily per-user video/audio limits and cooldown (Admin only).")
+@app_commands.describe(
+    video_daily="Max successful video requests per user per day (0 - 100; 0 disables).",
+    audio_daily="Max successful audio requests per user per day (0 - 200; 0 disables).",
+    cooldown_seconds="Per-user cooldown between audio/video requests in seconds (0 - 3600; 0 disables; Admins bypass).",
+)
+@app_commands.default_permissions(administrator=True)
+async def video_limit_command(
+    interaction: discord.Interaction,
+    video_daily: Optional[int] = None,
+    audio_daily: Optional[int] = None,
+    cooldown_seconds: Optional[int] = None,
+):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    if video_daily is None and audio_daily is None and cooldown_seconds is None:
+        await interaction.response.send_message(
+            f"Current daily per-user limits & cooldown:\n"
+            f"- Video: `{bot.video_daily_limit}/user`{' (disabled)' if bot.video_daily_limit == 0 else ''}\n"
+            f"- Audio: `{bot.audio_daily_limit}/user`{' (disabled)' if bot.audio_daily_limit == 0 else ''}\n"
+            f"- Cooldown: `{bot.video_cooldown_seconds}s`{' (disabled)' if bot.video_cooldown_seconds == 0 else ' (Admins bypass)'}\n"
+            f"-# Failed attempts do not count toward quota or cooldown.",
+            ephemeral=True,
+        )
+        return
+
+    updates: List[str] = []
+    if video_daily is not None:
+        if video_daily < 0 or video_daily > 100:
+            await interaction.response.send_message("❌ `video_daily` must be between 0 and 100.", ephemeral=True)
+            return
+        bot.video_daily_limit = video_daily
+        updates.append(f"Video: `{video_daily}/user`{' (disabled)' if video_daily == 0 else ''}")
+
+    if audio_daily is not None:
+        if audio_daily < 0 or audio_daily > 200:
+            await interaction.response.send_message("❌ `audio_daily` must be between 0 and 200.", ephemeral=True)
+            return
+        bot.audio_daily_limit = audio_daily
+        updates.append(f"Audio: `{audio_daily}/user`{' (disabled)' if audio_daily == 0 else ''}")
+
+    if cooldown_seconds is not None:
+        if cooldown_seconds < 0 or cooldown_seconds > 3600:
+            await interaction.response.send_message("❌ `cooldown_seconds` must be between 0 and 3600.", ephemeral=True)
+            return
+        bot.video_cooldown_seconds = cooldown_seconds
+        updates.append(f"Cooldown: `{cooldown_seconds}s`{' (disabled)' if cooldown_seconds == 0 else ' (Admins bypass)'}")
+
+    bot.save_settings()
+    await interaction.response.send_message(
+        "✅ Media limits updated (failed attempts do not count):\n" + "\n".join(f"- {u}" for u in updates),
+        ephemeral=True,
+    )
+
+
+@app_commands.command(name="videorole", description="View, set, or clear the role required for audio/video processing (Admin only).")
+@app_commands.describe(
+    role="Role allowed to process audio and video (Admins always allowed).",
+    clear="Set True to allow Everyone again.",
+)
+@app_commands.default_permissions(administrator=True)
+async def video_role_command(
+    interaction: discord.Interaction,
+    role: Optional[discord.Role] = None,
+    clear: bool = False,
+):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    if clear:
+        bot.video_role_id = None
+        bot.video_role_name = None
+        bot.save_settings()
+        await interaction.response.send_message(
+            "✅ Audio/video role restriction cleared. Processing is now open to **Everyone**.",
+            ephemeral=True,
+        )
+        return
+
+    if role is None:
+        current = bot._get_video_role_display(getattr(interaction, "guild", None))
+        await interaction.response.send_message(
+            f"Current audio/video access role: **{current}**\n"
+            f"-# Pass `role` to restrict access, or `clear:True` to allow Everyone.",
+            ephemeral=True,
+        )
+        return
+
+    bot.video_role_id = role.id
+    bot.video_role_name = role.name
+    bot.save_settings()
+    await interaction.response.send_message(
+        f"✅ Audio/video processing is now restricted to **@{role.name}** (and server Administrators).",
+        ephemeral=True,
+    )
+
+
+@app_commands.command(name="budget", description="View, configure, or reset daily/monthly API USD spend circuit breakers (Admin only).")
+@app_commands.describe(
+    daily_usd="Daily estimated spend cap in USD (0 - 1000; 0 disables).",
+    monthly_usd="Monthly estimated spend cap in USD (0 - 10000; 0 disables).",
+    reset="Set True to reset tracked daily and monthly spend counters to $0.00.",
+)
+@app_commands.default_permissions(administrator=True)
+async def budget_command(
+    interaction: discord.Interaction,
+    daily_usd: Optional[float] = None,
+    monthly_usd: Optional[float] = None,
+    reset: bool = False,
+):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    notes: List[str] = []
+
+    if daily_usd is not None:
+        if daily_usd < 0.0 or daily_usd > 1000.0:
+            await interaction.response.send_message("❌ `daily_usd` must be between 0 and 1000.", ephemeral=True)
+            return
+        bot.daily_budget_usd = float(daily_usd)
+        notes.append(f"Daily cap set to `{format_usd(bot.daily_budget_usd)}`" if bot.daily_budget_usd > 0 else "Daily cap disabled")
+
+    if monthly_usd is not None:
+        if monthly_usd < 0.0 or monthly_usd > 10000.0:
+            await interaction.response.send_message("❌ `monthly_usd` must be between 0 and 10000.", ephemeral=True)
+            return
+        bot.monthly_budget_usd = float(monthly_usd)
+        notes.append(f"Monthly cap set to `{format_usd(bot.monthly_budget_usd)}`" if bot.monthly_budget_usd > 0 else "Monthly cap disabled")
+
+    if daily_usd is not None or monthly_usd is not None:
+        bot.save_settings()
+
+    if reset:
+        bot.reset_spend_usage("all")
+        notes.append("Spend counters reset to `$0.00`")
+
+    status = bot.get_budget_status()
+    daily_txt = (
+        f"`{format_usd(status['daily_spent'])}` / `{format_usd(status['daily_limit'])}` ({status['daily_ratio'] * 100:.0f}%)"
+        if status["daily_limit"] > 0
+        else f"`{format_usd(status['daily_spent'])}` (unlimited)"
+    )
+    monthly_txt = (
+        f"`{format_usd(status['monthly_spent'])}` / `{format_usd(status['monthly_limit'])}` ({status['monthly_ratio'] * 100:.0f}%)"
+        if status["monthly_limit"] > 0
+        else f"`{format_usd(status['monthly_spent'])}` (unlimited)"
+    )
+    if status["is_exceeded"]:
+        state_txt = "🔴 Paused (`>= 100%` — audio/video blocked)"
+    elif status["is_warning"]:
+        state_txt = "🟡 Saver Mode (`>= 75%` — agentic downgraded to `audio_only`)"
+    else:
+        state_txt = "🟢 Normal"
+
+    header = ("✅ " + "; ".join(notes) + ".\n\n") if notes else ""
+    await interaction.response.send_message(
+        f"{header}**API Spend Budget Status** ({state_txt})\n"
+        f"- Daily: {daily_txt}\n"
+        f"- Monthly: {monthly_txt}\n"
+        f"-# At 75%, `agentic` video auto-downgrades to `audio_only`. At 100%, audio/video requests pause.",
+        ephemeral=True,
+    )
+
+
+@app_commands.command(name="videocache", description="View or clear the cross-user/channel media summary cache (Admin only).")
+@app_commands.describe(clear="Set True to clear all cached video/audio summaries.")
+@app_commands.default_permissions(administrator=True)
+async def video_cache_command(interaction: discord.Interaction, clear: bool = False):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    if clear:
+        removed = bot.clear_media_cache()
+        await interaction.response.send_message(
+            f"✅ Cleared **{removed}** cached media summary {'entry' if removed == 1 else 'entries'}.",
+            ephemeral=True,
+        )
+        return
+
+    ttl_hours = (getattr(bot, "media_cache_ttl", DEFAULT_MEDIA_CACHE_TTL_SECONDS) or 0) / 3600.0
+    count = len(getattr(bot, "_media_cache", {}) or {})
+    await interaction.response.send_message(
+        f"Media summary cache status:\n"
+        f"- Cached entries: `{count}` / `{MAX_MEDIA_CACHE_ENTRIES}`\n"
+        f"- Entry TTL: `{ttl_hours:g}h`\n"
+        f"-# Clipped sub-window requests are not stored in the full-video cache. Pass `clear:True` to wipe.",
+        ephemeral=True,
+    )
+
+
 @app_commands.command(name="help", description="Shows the list of available commands.")
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(title="Bot Commands", description="Here are the available slash commands:", color=discord.Color.green())
@@ -3362,6 +5957,8 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="/imagelimit [0-100]", value="Sets the per-user daily image generation limit (Admin only). Failed attempts don't count.", inline=False)
     embed.add_field(name="/imagethinking [minimal|medium|high]", value="Sets the thinking level for image generation (Admin only). Default: `minimal`.", inline=False)
     embed.add_field(name="/imagine [prompt] [transparent] [image] [image2]", value="Generates, edits, or combines images (1K max, optional transparent PNG, up to 2 input images).", inline=False)
+    embed.add_field(name="/videomode, /videomodel, /videoduration, /videocache", value="Admin controls for video mode (`agentic` / `audio_only` / `transcript_only` / `off`), dedicated media model, max durations (clipping supported), and summary cache.", inline=False)
+    embed.add_field(name="/videolimit, /videorole, /budget", value="Admin controls for daily A/V quotas & cooldown, optional role restriction, and daily/monthly USD spend circuit breakers.", inline=False)
     embed.add_field(name="/timeout [seconds] [fallback_seconds]", value="Sets the primary TTFT and optional fallback Gemini timeouts in seconds (Admin only).", inline=False)
     embed.add_field(name="/fallbacktimeout [seconds]", value="Sets the fallback Gemini model timeout in seconds (Admin only).", inline=False)
     embed.add_field(name="/temp [0.0 - 2.0]", value="Sets the model temperature between 0.0 and 2.0 (Admin only). Default is 0.7.", inline=False)
@@ -3375,15 +5972,21 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="/reloadprompts", value="Reloads system prompts and profile pictures from prompts.json.", inline=False)
     embed.add_field(name="/clearhistory", value="Clears the conversation history for this channel.", inline=False)
     embed.add_field(name="/help", value="Shows this help message.", inline=False)
-    embed.add_field(name="Mention the bot (@BotName)", value="Ask a question, or ask to generate/edit an image (including transparent PNGs).", inline=False)
+    embed.add_field(name="Mention the bot (@BotName)", value="Ask a question, share images/audio/video/YouTube clips, or ask to generate/edit an image.", inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @app_commands.command(name="clearhistory", description="Clears the conversation history for this channel.")
 async def clear_history(interaction: discord.Interaction):
     bot = interaction.client
     channel_id = interaction.channel_id
-    if channel_id in bot.message_history:
+    had_history = channel_id in bot.message_history
+    if had_history:
         bot.message_history[channel_id] = []
+    if hasattr(bot, "_processed_media_history"):
+        had_media = bot._processed_media_history.pop(channel_id, None) is not None
+    else:
+        had_media = False
+    if had_history or had_media:
         await interaction.response.send_message("Conversation history for this channel has been cleared.", ephemeral=True)
     else:
         await interaction.response.send_message("There is no history to clear for this channel.", ephemeral=True)
@@ -3400,6 +6003,13 @@ async def setup(bot: commands.Bot):
     bot.tree.add_command(image_limit_command)
     bot.tree.add_command(image_thinking_command)
     bot.tree.add_command(imagine_command)
+    bot.tree.add_command(video_mode_command)
+    bot.tree.add_command(video_model_command)
+    bot.tree.add_command(video_duration_command)
+    bot.tree.add_command(video_limit_command)
+    bot.tree.add_command(video_role_command)
+    bot.tree.add_command(budget_command)
+    bot.tree.add_command(video_cache_command)
     bot.tree.add_command(timeout_command)
     bot.tree.add_command(fallback_timeout_command)
     bot.tree.add_command(temp_command)

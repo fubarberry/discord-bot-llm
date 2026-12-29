@@ -102,7 +102,7 @@ def extract_article_title(raw_title: str, website_name: str = "") -> str:
 
 
 _SOURCE_LINE_RE = re.compile(r"^\s*-#\s*Source:\s*.+$", re.IGNORECASE)
-_BOT_FOOTER_LINE_RE = re.compile(r"^\s*-#\s*(?:System prompt|Fallback model used):.*$", re.IGNORECASE)
+_BOT_FOOTER_LINE_RE = re.compile(r"^\s*-#\s*(?:System prompt|Fallback model used|Video processed|Video context):.*$", re.IGNORECASE)
 
 
 def consolidate_source_citations(content: str) -> str:
@@ -303,6 +303,8 @@ async def run_search_augmented_generation(
     status_callback: Optional[Callable[[str], Awaitable[None]]] = None,
     max_search_steps: int = 3,
     images: Optional[List[Dict[str, Any]]] = None,
+    audio: Optional[List[Dict[str, Any]]] = None,
+    videos: Optional[List[Dict[str, Any]]] = None,
     metadata: Optional[Dict[str, Any]] = None,
     routing_decision: Optional[Any] = None
 ) -> Optional[str]:
@@ -316,11 +318,29 @@ async def run_search_augmented_generation(
         query_llm_fn: Async callable that takes (prompt, system_prompt, history) and returns str | None.
         status_callback: Async callable to update Discord status message.
         max_search_steps (int): Maximum iterative search/read steps.
+        images (Optional[List[Dict[str, Any]]]): Optional image items.
+        audio (Optional[List[Dict[str, Any]]]): Optional audio items (passed ONLY on final synthesis).
+        videos (Optional[List[Dict[str, Any]]]): Optional video items (passed ONLY on final synthesis).
 
     Returns:
         Optional[str]: Final generated response.
     """
-    async def _invoke_query_llm(p: str, s: str, h: Optional[List[Dict[str, str]]], imgs: Optional[List[Dict[str, Any]]] = None) -> Optional[str]:
+    async def _invoke_query_llm(
+        p: str,
+        s: str,
+        h: Optional[List[Dict[str, str]]],
+        imgs: Optional[List[Dict[str, Any]]] = None,
+        aud: Optional[List[Dict[str, Any]]] = None,
+        vids: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[str]:
+        if aud or vids:
+            try:
+                return await query_llm_fn(p, s, h, imgs, aud, vids)
+            except TypeError:
+                try:
+                    return await query_llm_fn(p, s, h, images=imgs, audio=aud, videos=vids)
+                except TypeError:
+                    pass
         if imgs:
             try:
                 return await query_llm_fn(p, s, h, imgs)
@@ -350,7 +370,7 @@ async def run_search_augmented_generation(
                 metadata["grounding_used"] = False
                 metadata["_current_stage"] = "response"
             await _safe_update_status(status_callback, "⏳ Generating response...")
-            return await _invoke_query_llm(prompt, system_prompt, history, images)
+            return await _invoke_query_llm(prompt, system_prompt, history, images, audio, videos)
 
         precomputed_query = getattr(routing_decision, "search_query", None)
         if precomputed_query:
@@ -416,7 +436,7 @@ async def run_search_augmented_generation(
             metadata["grounding_used"] = False
             metadata["_current_stage"] = "response"
         await _safe_update_status(status_callback, "⏳ Generating response...")
-        return await _invoke_query_llm(prompt, system_prompt, history, images)
+        return await _invoke_query_llm(prompt, system_prompt, history, images, audio, videos)
 
     print(f"Decision: Web search needed with initial query: '{initial_query}'")
 
@@ -575,7 +595,7 @@ async def run_search_augmented_generation(
 
     if metadata is not None:
         metadata["_current_stage"] = "response"
-    final_response = await _invoke_query_llm(prompt, augmented_system_prompt, history, images)
+    final_response = await _invoke_query_llm(prompt, augmented_system_prompt, history, images, audio, videos)
     if not final_response or final_response.startswith("⚠️"):
         return final_response
 

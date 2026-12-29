@@ -481,6 +481,9 @@ def extract_usage_from_gemini_response(response_obj: Any) -> Optional[Dict[str, 
     candidates_mod = _extract_modality_map(
         _get_field(usage_obj, "candidates_tokens_details", "candidatesTokensDetails")
     )
+    tool_use_mod = _extract_modality_map(
+        _get_field(usage_obj, "tool_use_prompt_tokens_details", "toolUsePromptTokensDetails")
+    )
 
     has_scalar = any(
         v is not None
@@ -493,12 +496,12 @@ def extract_usage_from_gemini_response(response_obj: Any) -> Optional[Dict[str, 
             total_tokens,
         )
     )
-    if not has_scalar and not prompt_mod and not cached_mod and not candidates_mod:
+    if not has_scalar and not prompt_mod and not cached_mod and not candidates_mod and not tool_use_mod:
         return None
 
     p_tok = prompt_tokens if prompt_tokens is not None else sum(prompt_mod.values())
     c_tok = cached_tokens if cached_tokens is not None else sum(cached_mod.values())
-    t_tok = tool_use_prompt_tokens if tool_use_prompt_tokens is not None else 0
+    t_tok = tool_use_prompt_tokens if tool_use_prompt_tokens is not None else sum(tool_use_mod.values())
     cand_tok = candidates_tokens if candidates_tokens is not None else sum(candidates_mod.values())
     th_tok = thoughts_tokens if thoughts_tokens is not None else 0
     tot_tok = total_tokens if total_tokens is not None else (p_tok + t_tok + cand_tok + th_tok)
@@ -513,6 +516,7 @@ def extract_usage_from_gemini_response(response_obj: Any) -> Optional[Dict[str, 
         "prompt_tokens_by_modality": prompt_mod,
         "cached_tokens_by_modality": cached_mod,
         "candidates_tokens_by_modality": candidates_mod,
+        "tool_use_prompt_tokens_by_modality": tool_use_mod,
     }
 
 
@@ -592,9 +596,16 @@ def build_api_call_record(
     image_generated: bool = False,
     image_size: Optional[str] = None,
     input_image_count: int = 0,
+    input_audio_count: int = 0,
+    input_video_count: int = 0,
+    video_processing_mode: Optional[str] = None,
+    media_duration_seconds: Optional[float] = None,
     fallback_used: bool = False,
 ) -> Dict[str, Any]:
     """Constructs a uniform API call usage record for cost aggregation."""
+    dur_val: Optional[float] = None
+    if isinstance(media_duration_seconds, (int, float)) and not isinstance(media_duration_seconds, bool):
+        dur_val = max(0.0, float(media_duration_seconds))
     return {
         "stage": stage or "response",
         "provider": (provider or "GEMINI").upper(),
@@ -606,6 +617,10 @@ def build_api_call_record(
         "image_generated": bool(image_generated),
         "image_size": image_size,
         "input_image_count": max(0, int(input_image_count or 0)),
+        "input_audio_count": max(0, int(input_audio_count or 0)),
+        "input_video_count": max(0, int(input_video_count or 0)),
+        "video_processing_mode": str(video_processing_mode) if video_processing_mode else None,
+        "media_duration_seconds": dur_val,
         "fallback_used": bool(fallback_used),
     }
 
@@ -705,6 +720,13 @@ def calculate_call_cost(
     image_generated = bool(call_record.get("image_generated"))
     image_size = call_record.get("image_size")
     input_image_count = _safe_int(call_record.get("input_image_count")) or 0
+    input_audio_count = _safe_int(call_record.get("input_audio_count")) or 0
+    input_video_count = _safe_int(call_record.get("input_video_count")) or 0
+    video_processing_mode = call_record.get("video_processing_mode")
+    raw_media_dur = call_record.get("media_duration_seconds")
+    media_duration_seconds: Optional[float] = None
+    if isinstance(raw_media_dur, (int, float)) and not isinstance(raw_media_dur, bool):
+        media_duration_seconds = max(0.0, float(raw_media_dur))
     fallback_used = bool(call_record.get("fallback_used"))
 
     pricing = get_model_pricing(model, provider=provider, as_of_date=as_of_date)
@@ -719,6 +741,7 @@ def calculate_call_cost(
     prompt_mod = usage.get("prompt_tokens_by_modality") if usage and isinstance(usage.get("prompt_tokens_by_modality"), dict) else {}
     cached_mod = usage.get("cached_tokens_by_modality") if usage and isinstance(usage.get("cached_tokens_by_modality"), dict) else {}
     candidates_mod = usage.get("candidates_tokens_by_modality") if usage and isinstance(usage.get("candidates_tokens_by_modality"), dict) else {}
+    tool_use_mod = usage.get("tool_use_prompt_tokens_by_modality") if usage and isinstance(usage.get("tool_use_prompt_tokens_by_modality"), dict) else {}
 
     in_text_tok, in_img_tok, in_aud_tok, in_vid_tok, has_modality_split = _reconcile_input_modalities(
         prompt_tokens=prompt_tokens,
@@ -792,7 +815,16 @@ def calculate_call_cost(
         input_audio_cost = (in_aud_tok / 1_000_000.0) * audio_in_rate
         input_video_cost = (in_vid_tok / 1_000_000.0) * in_rate
         cached_input_cost = (cached_tokens / 1_000_000.0) * cache_rate
-        tool_use_prompt_cost = (tool_use_prompt_tokens / 1_000_000.0) * in_rate
+        tool_use_audio_tok = _safe_int(tool_use_mod.get("AUDIO")) or 0
+        if tool_use_prompt_tokens > 0 and tool_use_audio_tok > 0 and audio_in_rate != in_rate:
+            billed_audio_tu = min(tool_use_prompt_tokens, tool_use_audio_tok)
+            billed_other_tu = max(0, tool_use_prompt_tokens - billed_audio_tu)
+            tool_use_prompt_cost = (
+                (billed_audio_tu / 1_000_000.0) * audio_in_rate
+                + (billed_other_tu / 1_000_000.0) * in_rate
+            )
+        else:
+            tool_use_prompt_cost = (tool_use_prompt_tokens / 1_000_000.0) * in_rate
         output_text_cost = (out_text_tokens / 1_000_000.0) * out_rate
         thoughts_cost = (thoughts_tokens / 1_000_000.0) * out_rate
         output_image_cost = (out_image_tokens / 1_000_000.0) * img_out_rate
@@ -835,6 +867,10 @@ def calculate_call_cost(
         "image_generated": image_generated,
         "image_size": image_size,
         "input_image_count": input_image_count,
+        "input_audio_count": input_audio_count,
+        "input_video_count": input_video_count,
+        "video_processing_mode": video_processing_mode,
+        "media_duration_seconds": media_duration_seconds,
         "prompt_tokens": prompt_tokens,
         "input_text_tokens": in_text_tok,
         "input_image_tokens": in_img_tok,
@@ -903,11 +939,16 @@ def summarize_request_cost(
         "has_unknown_rate": False,
     }
 
+    video_processing_modes: List[str] = []
     input_summary = {
         "text_tokens": 0,
         "text_cost": 0.0,
         "image_tokens": 0,
         "image_cost": 0.0,
+        "audio_tokens": 0,
+        "audio_cost": 0.0,
+        "video_tokens": 0,
+        "video_cost": 0.0,
         "other_media_tokens": 0,
         "other_media_cost": 0.0,
         "cached_tokens": 0,
@@ -915,6 +956,10 @@ def summarize_request_cost(
         "tool_use_tokens": 0,
         "tool_use_cost": 0.0,
         "input_image_count": 0,
+        "input_audio_count": 0,
+        "input_video_count": 0,
+        "video_processing_modes": video_processing_modes,
+        "media_duration_seconds": 0.0,
         "has_modality_split": False,
         "total_tokens": 0,
         "total_cost": 0.0,
@@ -1013,6 +1058,10 @@ def summarize_request_cost(
             input_summary["text_cost"] += c["input_text_cost"]
             input_summary["image_tokens"] += c["input_image_tokens"]
             input_summary["image_cost"] += c["input_image_cost"]
+            input_summary["audio_tokens"] += c["input_audio_tokens"]
+            input_summary["audio_cost"] += c["input_audio_cost"]
+            input_summary["video_tokens"] += c["input_video_tokens"]
+            input_summary["video_cost"] += c["input_video_cost"]
             input_summary["other_media_tokens"] += c["input_audio_tokens"] + c["input_video_tokens"]
             input_summary["other_media_cost"] += c["input_audio_cost"] + c["input_video_cost"]
             input_summary["cached_tokens"] += c["cached_tokens"]
@@ -1020,6 +1069,15 @@ def summarize_request_cost(
             input_summary["tool_use_tokens"] += c["tool_use_prompt_tokens"]
             input_summary["tool_use_cost"] += c["tool_use_prompt_cost"]
             input_summary["input_image_count"] += c["input_image_count"]
+            input_summary["input_audio_count"] += c["input_audio_count"]
+            input_summary["input_video_count"] += c["input_video_count"]
+            if c.get("video_processing_mode"):
+                _append_unique(video_processing_modes, c["video_processing_mode"])
+            if c.get("media_duration_seconds"):
+                input_summary["media_duration_seconds"] = max(
+                    input_summary["media_duration_seconds"],
+                    float(c["media_duration_seconds"]),
+                )
             if c["has_modality_split"]:
                 input_summary["has_modality_split"] = True
 
@@ -1050,17 +1108,20 @@ def summarize_request_cost(
     if decision_providers:
         decision_summary["provider"] = decision_providers[-1]
 
+    # Sum individual modality buckets (NOT other_media_*, to avoid double-counting audio/video)
     input_summary["total_tokens"] = (
         input_summary["text_tokens"]
         + input_summary["image_tokens"]
-        + input_summary["other_media_tokens"]
+        + input_summary["audio_tokens"]
+        + input_summary["video_tokens"]
         + input_summary["cached_tokens"]
         + input_summary["tool_use_tokens"]
     )
     input_summary["total_cost"] = (
         input_summary["text_cost"]
         + input_summary["image_cost"]
-        + input_summary["other_media_cost"]
+        + input_summary["audio_cost"]
+        + input_summary["video_cost"]
         + input_summary["cached_cost"]
         + input_summary["tool_use_cost"]
     )

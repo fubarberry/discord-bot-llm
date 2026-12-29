@@ -22,6 +22,8 @@ class RoutingDecision:
     needs_web_search: bool = False
     search_query: Optional[str] = None
     needs_image_processing: bool = False
+    needs_audio_processing: bool = False
+    needs_video_processing: bool = False
     needs_image_generation: bool = False
     wants_transparent_background: bool = False
     wants_user_pfp: bool = False
@@ -101,23 +103,44 @@ def _format_single_message_media(label: str, info: Optional[Dict[str, Any]]) -> 
 
     lines: List[str] = []
     attachments = info.get("image_attachments") or []
+    audio_attachments = info.get("audio_attachments") or []
+    video_attachments = info.get("video_attachments") or []
+    youtube_urls = info.get("youtube_urls") or []
+    video_urls = info.get("video_urls") or []
+    audio_urls = info.get("audio_urls") or []
     embeds = info.get("embeds") or []
     urls = info.get("urls") or []
     snapshot_media = info.get("snapshot_media")
 
     if attachments:
         lines.append(f"- {label} image attachments ({len(attachments)}): {', '.join(str(a) for a in attachments)}")
+    if audio_attachments:
+        lines.append(f"- {label} audio attachments ({len(audio_attachments)}): {', '.join(str(a) for a in audio_attachments)}")
+    if video_attachments:
+        lines.append(f"- {label} video attachments ({len(video_attachments)}): {', '.join(str(v) for v in video_attachments)}")
+    if youtube_urls:
+        lines.append(f"- {label} YouTube URLs ({len(youtube_urls)}): {', '.join(str(u) for u in youtube_urls)}")
+    if video_urls:
+        lines.append(f"- {label} direct video URLs ({len(video_urls)}): {', '.join(str(u) for u in video_urls)}")
+    if audio_urls:
+        lines.append(f"- {label} direct audio URLs ({len(audio_urls)}): {', '.join(str(u) for u in audio_urls)}")
     if embeds:
         lines.append(f"- {label} media embeds ({len(embeds)}): {', '.join(str(e) for e in embeds)}")
     if urls:
         lines.append(f"- {label} URLs ({len(urls)}): {', '.join(str(u) for u in urls)}")
     if isinstance(snapshot_media, dict) and snapshot_media.get("has_media"):
         att_c = snapshot_media.get("attachments", 0)
+        aud_c = snapshot_media.get("audio", 0)
+        vid_c = snapshot_media.get("videos", 0)
         emb_c = snapshot_media.get("embeds", 0)
         url_c = snapshot_media.get("urls", 0)
-        lines.append(
-            f"- {label} forwarded snapshot media: {att_c} attachment(s), {emb_c} embed(s), {url_c} URL(s)"
-        )
+        snap_bits = [f"{att_c} attachment(s)"]
+        if aud_c:
+            snap_bits.append(f"{aud_c} audio")
+        if vid_c:
+            snap_bits.append(f"{vid_c} video")
+        snap_bits.extend([f"{emb_c} embed(s)", f"{url_c} URL(s)"])
+        lines.append(f"- {label} forwarded snapshot media: {', '.join(snap_bits)}")
     elif snapshot_media is True:
         lines.append(f"- {label} forwarded snapshot contains media")
 
@@ -129,10 +152,62 @@ def format_media_context_summary(media_context: Optional[Dict[str, Any]]) -> str
     if not media_context or not isinstance(media_context, dict):
         return "Attached/linked media context: None."
 
-    has_any = bool(media_context.get("has_any_media_candidates"))
+    has_any = bool(
+        media_context.get("has_any_media_candidates")
+        or media_context.get("has_image_candidates")
+        or media_context.get("has_audio_candidates")
+        or media_context.get("has_video_candidates")
+    )
     lines: List[str] = []
     lines.extend(_format_single_message_media("Current message", media_context.get("current_message")))
     lines.extend(_format_single_message_media("Referenced/replied-to message", media_context.get("referenced_message")))
+
+    already_vids = media_context.get("already_processed_videos")
+    if already_vids:
+        snippets = []
+        if isinstance(already_vids, (list, tuple)):
+            for entry in already_vids:
+                if isinstance(entry, dict) and entry.get("summary"):
+                    lbl = str(entry.get("label") or "video")
+                    mode_lbl = str(entry.get("mode") or "processed")
+                    snip = str(entry["summary"]).replace("\n", " ").strip()
+                    if len(snip) > 350:
+                        snip = snip[:347] + "..."
+                    snippets.append(f'Video "{lbl}" ({mode_lbl}): "{snip}"')
+        if snippets:
+            lines.append(
+                "- WARNING: The referenced/linked video(s) were ALREADY processed/cached. "
+                f"Cached summary snippet: {' | '.join(snippets)}. "
+                "Prefer video_processing=false if this summary already answers the user's request."
+            )
+        else:
+            lines.append(
+                "- WARNING: The referenced/linked video(s) were ALREADY processed and summarized earlier in this conversation. "
+                "Prefer video_processing=false if the follow-up can be answered from existing context."
+            )
+
+    already_aud = media_context.get("already_processed_audio")
+    if already_aud:
+        snippets = []
+        if isinstance(already_aud, (list, tuple)):
+            for entry in already_aud:
+                if isinstance(entry, dict) and entry.get("summary"):
+                    lbl = str(entry.get("label") or "audio")
+                    snip = str(entry["summary"]).replace("\n", " ").strip()
+                    if len(snip) > 350:
+                        snip = snip[:347] + "..."
+                    snippets.append(f'Audio "{lbl}": "{snip}"')
+        if snippets:
+            lines.append(
+                "- WARNING: The referenced/linked audio clip(s) were ALREADY processed/cached. "
+                f"Cached summary snippet: {' | '.join(snippets)}. "
+                "Prefer audio_processing=false if this summary already answers the user's request."
+            )
+        else:
+            lines.append(
+                "- WARNING: The referenced/linked audio clip(s) were ALREADY processed earlier in this conversation. "
+                "Prefer audio_processing=false if the follow-up can be answered from existing context."
+            )
 
     if media_context.get("prompt_is_empty"):
         lines.append("- Current message has no accompanying text prompt.")
@@ -143,6 +218,40 @@ def format_media_context_summary(media_context: Optional[Dict[str, Any]]) -> str
         return "Attached/linked media context: None."
 
     return "Attached/linked media context:\n" + "\n".join(lines)
+
+
+def _extract_media_flags(media_context: Optional[Dict[str, Any]]) -> Dict[str, bool]:
+    """
+    Extracts granular image/audio/video candidate flags while preserving 100% backwards
+    compatibility with legacy media_context={'has_any_media_candidates': True}.
+    """
+    if not media_context or not isinstance(media_context, dict):
+        return {
+            "has_images": False,
+            "has_audio": False,
+            "has_video": False,
+            "video_already_processed": False,
+            "audio_already_processed": False,
+        }
+    has_granular = any(
+        k in media_context
+        for k in ("has_image_candidates", "has_audio_candidates", "has_video_candidates")
+    )
+    if has_granular:
+        has_images = bool(media_context.get("has_image_candidates"))
+        has_audio = bool(media_context.get("has_audio_candidates"))
+        has_video = bool(media_context.get("has_video_candidates"))
+    else:
+        has_images = bool(media_context.get("has_any_media_candidates"))
+        has_audio = False
+        has_video = False
+    return {
+        "has_images": has_images,
+        "has_audio": has_audio,
+        "has_video": has_video,
+        "video_already_processed": bool(media_context.get("already_processed_videos")),
+        "audio_already_processed": bool(media_context.get("already_processed_audio")),
+    }
 
 
 def _coerce_bool(val: Any, default: bool = False) -> bool:
@@ -201,10 +310,15 @@ def parse_routing_decision(
     allow_web_search: bool = True,
     has_media: bool = False,
     allow_image_generation: bool = True,
+    has_audio: bool = False,
+    has_video: bool = False,
+    allow_audio: bool = True,
+    allow_video: bool = True,
 ) -> RoutingDecision:
     """
-    Parses the decision model's output into a RoutingDecision, enforcing web-search, media,
-    and image-generation invariants.
+    Parses the decision model's output into a RoutingDecision, enforcing web-search, media
+    (image/audio/video), and image-generation invariants.
+    Audio and video default to False (fail-closed) when omitted or unparseable.
     """
     raw_str = raw_text or ""
     parsed_dict = _extract_json_object(raw_str)
@@ -212,6 +326,8 @@ def parse_routing_decision(
     needs_web_search = False
     search_query: Optional[str] = None
     needs_image_processing = has_media
+    needs_audio_processing = False
+    needs_video_processing = False
     needs_image_generation = False
     wants_transparent_background = False
     wants_user_pfp = False
@@ -237,6 +353,20 @@ def parse_routing_decision(
         )
         if img_key is not None:
             needs_image_processing = _coerce_bool(parsed_dict[img_key], default=has_media)
+
+        aud_key = next(
+            (k for k in ("audio_processing", "needs_audio_processing", "process_audio", "audio") if k in parsed_dict),
+            None
+        )
+        if aud_key is not None:
+            needs_audio_processing = _coerce_bool(parsed_dict[aud_key], default=False)
+
+        vid_key = next(
+            (k for k in ("video_processing", "needs_video_processing", "process_video", "video") if k in parsed_dict),
+            None
+        )
+        if vid_key is not None:
+            needs_video_processing = _coerce_bool(parsed_dict[vid_key], default=False)
 
         gen_key = next(
             (k for k in ("image_generation", "needs_image_generation", "generate_image", "image_edit") if k in parsed_dict),
@@ -280,6 +410,14 @@ def parse_routing_decision(
             # Default safely so images are not silently dropped on unparseable output
             needs_image_processing = has_media
 
+        aud_match = re.search(r"AUDIO_PROCESSING\s*:\s*(true|false|yes|no)", raw_str, re.IGNORECASE)
+        if aud_match:
+            needs_audio_processing = _coerce_bool(aud_match.group(1), default=False)
+
+        vid_match = re.search(r"VIDEO_PROCESSING\s*:\s*(true|false|yes|no)", raw_str, re.IGNORECASE)
+        if vid_match:
+            needs_video_processing = _coerce_bool(vid_match.group(1), default=False)
+
         gen_match = re.search(r"IMAGE_GENERATION\s*:\s*(true|false|yes|no)", raw_str, re.IGNORECASE)
         if gen_match:
             needs_image_generation = _coerce_bool(gen_match.group(1), default=False)
@@ -302,6 +440,12 @@ def parse_routing_decision(
     if not has_media:
         needs_image_processing = False
 
+    if not (has_audio and allow_audio):
+        needs_audio_processing = False
+
+    if not (has_video and allow_video):
+        needs_video_processing = False
+
     if not allow_image_generation:
         needs_image_generation = False
         wants_transparent_background = False
@@ -314,6 +458,8 @@ def parse_routing_decision(
         needs_web_search=needs_web_search,
         search_query=search_query,
         needs_image_processing=needs_image_processing,
+        needs_audio_processing=needs_audio_processing,
+        needs_video_processing=needs_video_processing,
         needs_image_generation=needs_image_generation,
         wants_transparent_background=wants_transparent_background,
         wants_user_pfp=wants_user_pfp,
@@ -325,6 +471,12 @@ def _build_decision_system_prompt(
     allow_web_search: bool,
     has_media: bool,
     allow_image_generation: bool = False,
+    has_audio: bool = False,
+    has_video: bool = False,
+    allow_audio: bool = True,
+    allow_video: bool = True,
+    video_already_processed: bool = False,
+    audio_already_processed: bool = False,
 ) -> str:
     """Builds the system instruction for the decision routing model."""
     ws_rule = (
@@ -350,6 +502,45 @@ def _build_decision_system_prompt(
         else "- image_processing: MUST be false because no image or media candidates are present.\n"
     )
 
+    schema_fields = [
+        '"web_search": true/false',
+        '"search_query": "concise query or null"',
+        '"image_processing": true/false',
+    ]
+
+    extra_rules = ""
+    if has_audio and allow_audio:
+        already_aud = (
+            " The audio clip was ALREADY processed earlier in this conversation; return false if the follow-up "
+            "can be answered from existing context."
+            if audio_already_processed
+            else ""
+        )
+        extra_rules += (
+            "- audio_processing: true ONLY if answering requires listening to, transcribing, or summarizing "
+            "an attached audio clip/voice message or direct audio URL (or when a bare audio message is sent "
+            "with no text and wasn't already processed). false for casual/unrelated chat or follow-ups answerable "
+            f"from history.{already_aud}\n"
+        )
+        schema_fields.append('"audio_processing": true/false')
+
+    if has_video and allow_video:
+        already_vid = (
+            " WARNING: The referenced/linked video was ALREADY summarized/processed in recent history; "
+            "return false if the follow-up can be answered from existing conversation context without re-processing the video."
+            if video_already_processed
+            else ""
+        )
+        extra_rules += (
+            "- video_processing: true ONLY if the user asks to watch, summarize, explain, transcribe, fact-check, "
+            "or answer questions about an attached/linked/replied-to video or YouTube link (or sent a bare "
+            "video/YouTube link mentioning the bot with no text AND it was not already processed in history). "
+            "false for casual/unrelated chat, mentioning a link without asking the bot to watch/analyze it, "
+            "or when the video was ALREADY summarized/processed in recent conversation history and the follow-up "
+            f"can be answered from existing context without re-processing the video.{already_vid}\n"
+        )
+        schema_fields.append('"video_processing": true/false')
+
     if allow_image_generation:
         gen_rule = (
             "- image_generation: true ONLY if the user is explicitly asking to generate, create, draw, render, "
@@ -364,23 +555,25 @@ def _build_decision_system_prompt(
             "on my pfp' or 'give @User's pfp laser eyes'. false if generating a brand-new pfp from scratch (e.g. "
             "'make me a new pfp of a dragon') or not referencing an existing profile picture.\n"
         )
-        schema = (
-            '{"web_search": true/false, "search_query": "concise query or null", '
-            '"image_processing": true/false, "image_generation": true/false, '
-            '"transparent_background": true/false, "use_user_pfp": true/false}'
-        )
+        schema_fields.extend([
+            '"image_generation": true/false',
+            '"transparent_background": true/false',
+            '"use_user_pfp": true/false',
+        ])
     else:
         gen_rule = ""
-        schema = '{"web_search": true/false, "search_query": "concise query or null", "image_processing": true/false}'
+
+    schema = "{" + ", ".join(schema_fields) + "}"
 
     return (
         "You are an AI routing decision model. Your job is to decide whether a user message requires "
-        "web search, image processing, and/or image generation/editing.\n"
+        "web search, image/audio/video processing, and/or image generation/editing.\n"
         "Respond strictly with a single valid JSON object and nothing else (no markdown, no explanation) in this exact schema:\n"
         f"{schema}\n\n"
         "Rules:\n"
         f"{ws_rule}"
         f"{img_rule}"
+        f"{extra_rules}"
         f"{gen_rule}"
     )
 
@@ -389,6 +582,12 @@ def _build_decisions_api_questions(
     allow_web_search: bool,
     has_media: bool,
     allow_image_generation: bool = False,
+    has_audio: bool = False,
+    has_video: bool = False,
+    allow_audio: bool = True,
+    allow_video: bool = True,
+    video_already_processed: bool = False,
+    audio_already_processed: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """Builds the structured `noul` (yes/no) question map for the Gemini Decisions API."""
     questions: Dict[str, Dict[str, Any]] = {}
@@ -428,6 +627,57 @@ def _build_decisions_api_questions(
                 "false_description": (
                     "Unrelated text chat that does not depend on inspecting any image, "
                     "even if replying to a message that happened to contain an image or a regular non-image webpage link."
+                ),
+            },
+        }
+
+    if has_audio and allow_audio:
+        aud_note = (
+            " NOTE: This audio clip was ALREADY processed earlier in the conversation."
+            if audio_already_processed
+            else ""
+        )
+        questions["audio_processing"] = {
+            "type": "noul",
+            "instructions": (
+                "Does answering the user's message require listening to, transcribing, or analyzing "
+                f"attached/linked/replied-to audio or voice message files?{aud_note}"
+            ),
+            "criteria": {
+                "true_description": (
+                    "The user asks to transcribe, summarize, listen to, or answer questions about an audio clip "
+                    "or voice message, or sent a bare audio file with no text that has not already been processed."
+                ),
+                "false_description": (
+                    "Casual/unrelated chat, mentioning an audio link without asking to analyze it, "
+                    "OR the audio was already processed in recent conversation history and the follow-up can be "
+                    "answered from existing context without re-processing."
+                ),
+            },
+        }
+
+    if has_video and allow_video:
+        vid_note = (
+            " NOTE: This video was ALREADY processed/summarized earlier in the conversation."
+            if video_already_processed
+            else ""
+        )
+        questions["video_processing"] = {
+            "type": "noul",
+            "instructions": (
+                "Does answering the user's message require processing an attached, linked, or replied-to "
+                f"video or YouTube link (which incurs significant API cost)?{vid_note}"
+            ),
+            "criteria": {
+                "true_description": (
+                    "The user asks to watch, summarize, explain, transcribe, fact-check, or answer questions "
+                    "about an attached/linked/replied-to video or YouTube link, or sent a bare video/YouTube link "
+                    "mentioning the bot with no text AND it was not already processed in history."
+                ),
+                "false_description": (
+                    "Casual/unrelated chat, mentioning a link without asking the bot to watch/analyze it, "
+                    "OR the video was ALREADY summarized/processed in recent conversation history and the follow-up "
+                    "can be answered from existing context without re-processing the video."
                 ),
             },
         }
@@ -515,10 +765,15 @@ def parse_decisions_api_response(
     has_media: bool = False,
     threshold: float = 0.5,
     allow_image_generation: bool = True,
+    has_audio: bool = False,
+    has_video: bool = False,
+    allow_audio: bool = True,
+    allow_video: bool = True,
 ) -> RoutingDecision:
     """
     Parses a Gemini Decisions API JSON response into a RoutingDecision,
-    enforcing web-search, media, and image-generation invariants.
+    enforcing web-search, media (image/audio/video), and image-generation invariants.
+    Audio and video default to False (fail-closed) if missing from answers.
     """
     answers = response_data.get("answers")
     if not isinstance(answers, dict):
@@ -540,6 +795,22 @@ def parse_decisions_api_response(
             )
         else:
             needs_image_processing = True
+
+    needs_audio_processing = False
+    if has_audio and allow_audio and "audio_processing" in answers:
+        needs_audio_processing = _extract_noul_bool(
+            answers["audio_processing"],
+            threshold=threshold,
+            default=False,
+        )
+
+    needs_video_processing = False
+    if has_video and allow_video and "video_processing" in answers:
+        needs_video_processing = _extract_noul_bool(
+            answers["video_processing"],
+            threshold=threshold,
+            default=False,
+        )
 
     needs_image_generation = False
     wants_transparent_background = False
@@ -572,6 +843,8 @@ def parse_decisions_api_response(
         needs_web_search=needs_web_search,
         search_query=None,
         needs_image_processing=needs_image_processing,
+        needs_audio_processing=needs_audio_processing,
+        needs_video_processing=needs_video_processing,
         needs_image_generation=needs_image_generation,
         wants_transparent_background=wants_transparent_background,
         wants_user_pfp=wants_user_pfp,
@@ -619,6 +892,8 @@ async def decide_message_routing(
     media_context: Optional[Dict[str, Any]] = None,
     allow_web_search: bool = True,
     allow_image_generation: bool = False,
+    allow_audio: bool = True,
+    allow_video: bool = True,
     decision_model: Optional[str] = None,
     fallback_model: Optional[str] = None,
     active_provider: Optional[str] = None,
@@ -632,16 +907,29 @@ async def decide_message_routing(
 ) -> Optional[RoutingDecision]:
     """
     Runs the decision model (defaulting to gemini-decision-1) to determine whether
-    web search, image processing, and/or image generation/editing are needed for a message.
+    web search, image/audio/video processing, and/or image generation/editing are needed for a message.
     """
-    has_media = bool(media_context and media_context.get("has_any_media_candidates"))
+    media_flags = _extract_media_flags(media_context)
+    has_media = media_flags["has_images"]
+    has_audio = media_flags["has_audio"]
+    has_video = media_flags["has_video"]
+    video_already_processed = media_flags["video_already_processed"]
+    audio_already_processed = media_flags["audio_already_processed"]
 
-    # Short-circuit when web search, media candidates, and image generation are all inactive
-    if not allow_web_search and not has_media and not allow_image_generation:
+    # Short-circuit when web search, all enabled media candidates, and image generation are inactive
+    if (
+        not allow_web_search
+        and not has_media
+        and not (has_audio and allow_audio)
+        and not (has_video and allow_video)
+        and not allow_image_generation
+    ):
         return RoutingDecision(
             needs_web_search=False,
             search_query=None,
             needs_image_processing=False,
+            needs_audio_processing=False,
+            needs_video_processing=False,
             needs_image_generation=False,
             wants_transparent_background=False,
         )
@@ -665,6 +953,12 @@ async def decide_message_routing(
         allow_web_search=allow_web_search,
         has_media=has_media,
         allow_image_generation=allow_image_generation,
+        has_audio=has_audio,
+        has_video=has_video,
+        allow_audio=allow_audio,
+        allow_video=allow_video,
+        video_already_processed=video_already_processed,
+        audio_already_processed=audio_already_processed,
     )
 
     tried_gemini_models = set()
@@ -700,6 +994,12 @@ async def decide_message_routing(
                 allow_web_search=allow_web_search,
                 has_media=has_media,
                 allow_image_generation=allow_image_generation,
+                has_audio=has_audio,
+                has_video=has_video,
+                allow_audio=allow_audio,
+                allow_video=allow_video,
+                video_already_processed=video_already_processed,
+                audio_already_processed=audio_already_processed,
             )
             try:
                 api_resp = await decisions_fn(
@@ -719,6 +1019,10 @@ async def decide_message_routing(
                     allow_web_search=allow_web_search,
                     has_media=has_media,
                     allow_image_generation=allow_image_generation,
+                    has_audio=has_audio,
+                    has_video=has_video,
+                    allow_audio=allow_audio,
+                    allow_video=allow_video,
                 )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = target_decision_model
@@ -763,6 +1067,10 @@ async def decide_message_routing(
                     allow_web_search=allow_web_search,
                     has_media=has_media,
                     allow_image_generation=allow_image_generation,
+                    has_audio=has_audio,
+                    has_video=has_video,
+                    allow_audio=allow_audio,
+                    allow_video=allow_video,
                 )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = decision_meta.get("model") or target_decision_model
@@ -825,6 +1133,10 @@ async def decide_message_routing(
                     allow_web_search=allow_web_search,
                     has_media=has_media,
                     allow_image_generation=allow_image_generation,
+                    has_audio=has_audio,
+                    has_video=has_video,
+                    allow_audio=allow_audio,
+                    allow_video=allow_video,
                 )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = target_fallback_model
@@ -880,6 +1192,10 @@ async def decide_message_routing(
                 allow_web_search=allow_web_search,
                 has_media=has_media,
                 allow_image_generation=allow_image_generation,
+                has_audio=has_audio,
+                has_video=has_video,
+                allow_audio=allow_audio,
+                allow_video=allow_video,
             )
             decision.decision_provider = "LMSTUDIO"
             decision.decision_model_used = active_model or "local-model"
@@ -931,6 +1247,10 @@ async def decide_message_routing(
                     allow_web_search=allow_web_search,
                     has_media=has_media,
                     allow_image_generation=allow_image_generation,
+                    has_audio=has_audio,
+                    has_video=has_video,
+                    allow_audio=allow_audio,
+                    allow_video=allow_video,
                 )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = active_model

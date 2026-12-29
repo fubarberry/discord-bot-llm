@@ -32,6 +32,9 @@ Thumbs.db
 settings.json
 banned_words.json
 image_usage.json
+media_usage.json
+media_cache.json
+spend_usage.json
 log.txt
 
 #pycache files

@@ -138,6 +138,10 @@ async def query_llm(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     images: Optional[List[Dict[str, Any]]] = None,
+    audio: Optional[List[Dict[str, Any]]] = None,
+    videos: Optional[List[Dict[str, Any]]] = None,
+    video_mode: Optional[str] = None,
+    allow_fallback: bool = True,
     metadata: Optional[Dict[str, Any]] = None,
     temperature: Optional[float] = None,
     fallback_model: Optional[str] = None,
@@ -161,24 +165,38 @@ async def query_llm(
         metadata["model"] = active_model or ("gemini-2.0-flash" if active_provider == "GEMINI" else "local-model")
         metadata["temperature"] = active_temperature
 
+    if active_provider != "GEMINI" and (videos or audio):
+        return (
+            f"⚠️ **Media Processing Unavailable**: Audio and video processing requires the **Google Gemini** provider "
+            f"(currently using `{active_provider}`). An administrator can switch providers with `/provider Gemini`."
+        )
+
     if active_provider == "GEMINI":
         active_fallback = fallback_model or _get_default_fallback_model(active_provider)
         active_timeout = timeout if timeout is not None else _get_default_timeout(active_provider)
         active_fallback_timeout = fallback_timeout if fallback_timeout is not None else _get_default_fallback_timeout(active_provider)
         print(f"Using Gemini API as the LLM provider (Model: {active_model}, Fallback: {active_fallback}, Temp: {active_temperature}, Timeout: {active_timeout}s, Fallback Timeout: {active_fallback_timeout}s).")
+        gemini_kwargs: Dict[str, Any] = {
+            "grounding": use_google_search,
+            "model_name": active_model,
+            "images": images,
+            "temperature": active_temperature,
+            "fallback_model": active_fallback,
+            "timeout": active_timeout,
+            "fallback_timeout": active_fallback_timeout,
+            "metadata": metadata,
+            "status_callback": status_callback,
+        }
+        if audio or videos or video_mode is not None or not allow_fallback:
+            gemini_kwargs["audio"] = audio
+            gemini_kwargs["videos"] = videos
+            gemini_kwargs["video_mode"] = video_mode
+            gemini_kwargs["allow_fallback"] = allow_fallback
         return await get_gemini_response(
             prompt,
             system_prompt,
             history,
-            grounding=use_google_search,
-            model_name=active_model,
-            images=images,
-            temperature=active_temperature,
-            fallback_model=active_fallback,
-            timeout=active_timeout,
-            fallback_timeout=active_fallback_timeout,
-            metadata=metadata,
-            status_callback=status_callback
+            **gemini_kwargs
         )
     elif active_provider == "LMSTUDIO":
         print(f"Using LM Studio as the LLM provider (Model: {active_model or 'local-model'}, Temp: {active_temperature}).")
@@ -198,6 +216,10 @@ async def get_llm_response(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     images: Optional[List[Dict[str, Any]]] = None,
+    audio: Optional[List[Dict[str, Any]]] = None,
+    videos: Optional[List[Dict[str, Any]]] = None,
+    video_mode: Optional[str] = None,
+    allow_fallback: bool = True,
     metadata: Optional[Dict[str, Any]] = None,
     temperature: Optional[float] = None,
     fallback_model: Optional[str] = None,
@@ -220,6 +242,10 @@ async def get_llm_response(
         provider (str): Optional override for LLM provider ('GEMINI' or 'LMSTUDIO').
         model (str): Optional override for model name.
         images (Optional[List[Dict[str, Any]]]): Optional images to include with the prompt.
+        audio (Optional[List[Dict[str, Any]]]): Optional audio items to include (Gemini only).
+        videos (Optional[List[Dict[str, Any]]]): Optional video items to include (Gemini only).
+        video_mode (Optional[str]): 'agentic' or 'audio_only' video processing mode.
+        allow_fallback (bool): Whether to allow switching to fallback_model on transient errors.
         metadata (Optional[Dict[str, Any]]): Optional dictionary to capture execution metadata (provider, model, grounding_used, temperature).
         temperature (Optional[float]): Optional override for model temperature (e.g. 0.7).
         fallback_model (Optional[str]): Optional fallback model name for Gemini.
@@ -238,6 +264,12 @@ async def get_llm_response(
     active_provider = (provider or _get_default_provider()).upper()
     active_model = model or _get_default_model(active_provider)
     active_temperature = temperature if temperature is not None else _get_default_temperature()
+
+    if active_provider != "GEMINI" and (videos or audio):
+        return (
+            f"⚠️ **Media Processing Unavailable**: Audio and video processing requires the **Google Gemini** provider "
+            f"(currently using `{active_provider}`). An administrator can switch providers with `/provider Gemini`."
+        )
 
     effective_mode = normalize_grounding_mode(grounding_mode if grounding_mode is not None else grounding)
     if effective_mode == GROUNDING_MODE_GOOGLE and active_provider != "GEMINI":
@@ -280,6 +312,12 @@ async def get_llm_response(
         metadata["decision_fallback_reason"] = getattr(routing_decision, "decision_fallback_reason", None)
         metadata["decision_web_search"] = bool(getattr(routing_decision, "needs_web_search", False))
         metadata["decision_image_processing"] = bool(getattr(routing_decision, "needs_image_processing", False))
+        dec_aud = getattr(routing_decision, "needs_audio_processing", None)
+        if dec_aud is not None:
+            metadata["decision_audio_processing"] = bool(dec_aud)
+        dec_vid = getattr(routing_decision, "needs_video_processing", None)
+        if dec_vid is not None:
+            metadata["decision_video_processing"] = bool(dec_vid)
         metadata["decision_search_query"] = getattr(routing_decision, "search_query", None)
         dec_records = getattr(routing_decision, "usage_records", None)
         if dec_records and not any(
@@ -305,6 +343,10 @@ async def get_llm_response(
                 provider=provider,
                 model=model,
                 images=images,
+                audio=audio,
+                videos=videos,
+                video_mode=video_mode,
+                allow_fallback=allow_fallback,
                 metadata=metadata,
                 temperature=active_temperature,
                 fallback_model=fallback_model,
@@ -329,6 +371,10 @@ async def get_llm_response(
             provider=provider,
             model=model,
             images=images,
+            audio=audio,
+            videos=videos,
+            video_mode=video_mode,
+            allow_fallback=allow_fallback,
             metadata=metadata,
             temperature=active_temperature,
             fallback_model=fallback_model,
@@ -355,6 +401,10 @@ async def get_llm_response(
                 provider=provider,
                 model=model,
                 images=images,
+                audio=audio,
+                videos=videos,
+                video_mode=video_mode,
+                allow_fallback=allow_fallback,
                 metadata=metadata,
                 temperature=active_temperature,
                 fallback_model=fallback_model,
@@ -367,7 +417,9 @@ async def get_llm_response(
             p: str,
             s: str,
             h: Optional[List[Dict[str, str]]],
-            imgs: Optional[List[Dict[str, Any]]] = None
+            imgs: Optional[List[Dict[str, Any]]] = None,
+            audio_in: Optional[List[Dict[str, Any]]] = None,
+            videos_in: Optional[List[Dict[str, Any]]] = None,
         ) -> Optional[str]:
             step_model = model
             step_fallback = fallback_model
@@ -389,6 +441,10 @@ async def get_llm_response(
                 provider=provider,
                 model=step_model,
                 images=imgs,
+                audio=audio_in,
+                videos=videos_in,
+                video_mode=video_mode if videos_in else None,
+                allow_fallback=allow_fallback,
                 metadata=session_metadata,
                 temperature=active_temperature,
                 fallback_model=step_fallback,
@@ -397,16 +453,20 @@ async def get_llm_response(
                 status_callback=status_callback
             )
 
-        return await run_search_augmented_generation(
-            prompt=prompt,
-            system_prompt=system_prompt,
-            history=history,
-            query_llm_fn=_query_helper,
-            status_callback=status_callback,
-            images=images,
-            metadata=session_metadata,
-            routing_decision=routing_decision
-        )
+        sa_kwargs: Dict[str, Any] = {
+            "prompt": prompt,
+            "system_prompt": system_prompt,
+            "history": history,
+            "query_llm_fn": _query_helper,
+            "status_callback": status_callback,
+            "images": images,
+            "metadata": session_metadata,
+            "routing_decision": routing_decision,
+        }
+        if audio or videos:
+            sa_kwargs["audio"] = audio
+            sa_kwargs["videos"] = videos
+        return await run_search_augmented_generation(**sa_kwargs)
 
     session_metadata["_current_stage"] = "response"
     return await query_llm(
@@ -417,6 +477,10 @@ async def get_llm_response(
         provider=provider,
         model=model,
         images=images,
+        audio=audio,
+        videos=videos,
+        video_mode=video_mode,
+        allow_fallback=allow_fallback,
         metadata=metadata,
         temperature=active_temperature,
         fallback_model=fallback_model,

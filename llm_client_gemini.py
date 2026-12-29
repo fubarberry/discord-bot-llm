@@ -12,6 +12,15 @@ from dataclasses import dataclass
 from typing import List, Dict, Optional, Any, Callable, Awaitable, Tuple, Union
 
 from pricing import build_api_call_record, extract_usage_from_gemini_response
+from media_utils import (
+    VIDEO_MODE_AGENTIC,
+    VIDEO_MODE_AUDIO_ONLY,
+    VIDEO_MODE_TRANSCRIPT_ONLY,
+    VIDEO_MODE_OFF,
+    INLINE_MEDIA_MAX_BYTES,
+    normalize_video_mode,
+    parse_google_duration,
+)
 
 _ACTIVE_GEMINI_METADATA: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
     "_ACTIVE_GEMINI_METADATA", default=None
@@ -21,6 +30,10 @@ DEFAULT_PRIMARY_RETRIES = 2
 PRIMARY_RETRY_BACKOFFS = (0.5, 1.5)
 GEMINI_DECISIONS_API_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 GEMINI_GENERATE_CONTENT_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+GEMINI_STREAM_GENERATE_CONTENT_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
+GEMINI_FILES_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
+GEMINI_FILES_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_VIDEO_REQUEST_TIMEOUT = 60.0
 DEFAULT_GEMINI_IMAGE_MODEL = "gemini-nano-banana-3"
 MAX_IMAGE_GENERATION_SIZE = "1K"
 MAX_IMAGE_GENERATION_INPUT_IMAGES = 2
@@ -659,6 +672,668 @@ async def _execute_gemini_request(
     return result_text
 
 
+_AGENTIC_EXCLUDED_SUBSTRINGS = (
+    "-image",
+    "-tts",
+    "-live",
+    "-transcribe",
+    "decision",
+    "embedding",
+    "lyria",
+    "genie",
+    "omni",
+    "gemma",
+)
+
+
+def model_supports_agentic_video(model_name: Optional[str]) -> bool:
+    """
+    Returns True only for Gemini chat models documented to support Agentic Video Understanding
+    (Gemini 4 / Helium, Gemini 5+, and Gemini 3.5–3.9 including 3.5 Flash-Lite).
+    Fail-closed for older models (3.1, 3-flash, 2.5, 2.0, 1.5), specialized models, and unknowns.
+    """
+    if not model_name or not isinstance(model_name, str):
+        return False
+    normalized = model_name.strip().lower()
+    if normalized.startswith("models/"):
+        normalized = normalized[len("models/"):]
+    if not normalized:
+        return False
+    if any(tok in normalized for tok in _AGENTIC_EXCLUDED_SUBSTRINGS):
+        return False
+    if normalized == "gemini-helium" or normalized.startswith("gemini-helium-"):
+        return True
+    if normalized.startswith(("gemini-4-", "gemini-4.")):
+        return True
+    if normalized.startswith("gemini-5"):
+        return True
+    if re.match(r"^gemini-3\.[5-9]-", normalized):
+        return True
+    return False
+
+
+class _AgenticVideoUnsupportedError(Exception):
+    """Raised when the selected model or API endpoint does not support AGENTIC video processing."""
+
+
+class _AudioOnlyRejectedByApiError(Exception):
+    """Raised when the API rejects audio-only videoMetadata.contentLayers extraction."""
+
+
+class _TranscriptOnlyRejectedByApiError(Exception):
+    """Raised when the API rejects transcript-only videoMetadata.contentLayers extraction."""
+
+
+async def upload_gemini_file(
+    data: bytes,
+    mime_type: str,
+    display_name: str = "media",
+    api_key: Optional[str] = None,
+    timeout: float = 120.0,
+) -> Dict[str, Any]:
+    """
+    Uploads binary media via the Gemini Files API resumable upload protocol,
+    polls until ACTIVE, and returns {'name', 'uri', 'mime_type', 'video_duration_seconds'}.
+    """
+    resolved_key = api_key or os.getenv("GEMINI_API_KEY")
+    if not resolved_key:
+        raise RuntimeError("GEMINI_API_KEY is missing.")
+    if aiohttp is None:
+        raise RuntimeError("aiohttp is not installed.")
+    if not data:
+        raise ValueError("Cannot upload empty media payload.")
+
+    num_bytes = len(data)
+    clean_mime = (mime_type or "application/octet-stream").split(";", 1)[0].strip()
+    safe_display = (display_name or "media")[:128]
+    start_headers = {
+        "x-goog-api-key": resolved_key,
+        "X-Goog-Upload-Protocol": "resumable",
+        "X-Goog-Upload-Command": "start",
+        "X-Goog-Upload-Header-Content-Length": str(num_bytes),
+        "X-Goog-Upload-Header-Content-Type": clean_mime,
+        "Content-Type": "application/json",
+    }
+    deadline = time.monotonic() + max(10.0, float(timeout))
+    client_timeout = aiohttp.ClientTimeout(total=max(10.0, float(timeout)))
+
+    async with aiohttp.ClientSession(timeout=client_timeout) as session:
+        async with session.post(
+            GEMINI_FILES_UPLOAD_URL,
+            headers=start_headers,
+            json={"file": {"display_name": safe_display}},
+        ) as start_resp:
+            if start_resp.status >= 400:
+                err_txt = await start_resp.text()
+                raise RuntimeError(f"Gemini Files upload start failed ({start_resp.status}): {err_txt}")
+            upload_url = start_resp.headers.get("X-Goog-Upload-URL") or start_resp.headers.get("x-goog-upload-url")
+            if not upload_url:
+                raise RuntimeError("Gemini Files upload start did not return X-Goog-Upload-URL.")
+
+        put_headers = {
+            "Content-Length": str(num_bytes),
+            "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-Command": "upload, finalize",
+        }
+        async with session.post(upload_url, headers=put_headers, data=data) as fin_resp:
+            fin_text = await fin_resp.text()
+            if fin_resp.status >= 400:
+                raise RuntimeError(f"Gemini Files upload finalize failed ({fin_resp.status}): {fin_text}")
+            fin_data = json.loads(fin_text) if fin_text else {}
+
+        file_obj = fin_data.get("file", fin_data) if isinstance(fin_data, dict) else {}
+        file_name = file_obj.get("name")
+        file_uri = file_obj.get("uri")
+        state = str(file_obj.get("state") or "").upper()
+        if not file_name:
+            raise RuntimeError("Gemini Files upload response missing file name.")
+
+        poll_headers = {"x-goog-api-key": resolved_key}
+        while state in ("", "PROCESSING"):
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError(f"Timed out waiting for Gemini file '{file_name}' to process.")
+            await asyncio.sleep(2.0)
+            poll_url = f"{GEMINI_FILES_BASE_URL}/{file_name.lstrip('/')}"
+            async with session.get(poll_url, headers=poll_headers) as poll_resp:
+                poll_text = await poll_resp.text()
+                if poll_resp.status >= 400:
+                    raise RuntimeError(f"Gemini Files status poll failed ({poll_resp.status}): {poll_text}")
+                poll_data = json.loads(poll_text) if poll_text else {}
+                file_obj = poll_data.get("file", poll_data) if isinstance(poll_data, dict) else {}
+                file_uri = file_obj.get("uri") or file_uri
+                state = str(file_obj.get("state") or "").upper()
+
+        if state == "FAILED":
+            err_detail = file_obj.get("error") or "File processing failed."
+            raise RuntimeError(f"Gemini Files processing failed for '{file_name}': {err_detail}")
+
+        video_meta = file_obj.get("videoMetadata") if isinstance(file_obj.get("videoMetadata"), dict) else {}
+        video_dur = parse_google_duration(video_meta.get("videoDuration"))
+        return {
+            "name": file_name,
+            "uri": file_uri,
+            "mime_type": file_obj.get("mimeType") or clean_mime,
+            "video_duration_seconds": video_dur,
+        }
+
+
+async def delete_gemini_file(file_name: Optional[str], api_key: Optional[str] = None) -> None:
+    """Best-effort deletion of a temporary Gemini Files API resource."""
+    if not file_name or aiohttp is None:
+        return
+    resolved_key = api_key or os.getenv("GEMINI_API_KEY")
+    if not resolved_key:
+        return
+    clean_name = str(file_name).strip().lstrip("/")
+    if not clean_name:
+        return
+    url = f"{GEMINI_FILES_BASE_URL}/{clean_name}"
+    headers = {"x-goog-api-key": resolved_key}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15.0)) as session:
+            async with session.delete(url, headers=headers) as resp:
+                if resp.status >= 400 and resp.status != 404:
+                    print(f"Warning: Failed to delete Gemini file '{clean_name}': HTTP {resp.status}")
+    except Exception as exc:
+        print(f"Warning: Exception deleting Gemini file '{clean_name}': {exc}")
+
+
+def _build_audio_part(audio_item: Dict[str, Any]) -> Dict[str, Any]:
+    """Builds a Gemini REST Part dict for an audio input (inlineData or fileData)."""
+    mime = (audio_item.get("mime_type") or "audio/mp3").split(";", 1)[0].strip()
+    file_uri = audio_item.get("gemini_file_uri") or audio_item.get("uri")
+    if file_uri:
+        part: Dict[str, Any] = {
+            "fileData": {
+                "fileUri": str(file_uri),
+                "mimeType": mime,
+            }
+        }
+    else:
+        raw_bytes = audio_item.get("data")
+        if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+            raise ValueError("Audio item missing both file URI and raw bytes.")
+        part = {
+            "inlineData": {
+                "mimeType": mime,
+                "data": base64.b64encode(bytes(raw_bytes)).decode("ascii"),
+            }
+        }
+
+    clip_start = audio_item.get("clip_start_seconds")
+    clip_end = audio_item.get("clip_end_seconds")
+    if (
+        isinstance(clip_start, (int, float)) and not isinstance(clip_start, bool)
+        and isinstance(clip_end, (int, float)) and not isinstance(clip_end, bool)
+        and clip_start >= 0 and clip_end > clip_start
+    ):
+        part["audioMetadata"] = {
+            "startOffset": f"{int(clip_start)}s",
+            "endOffset": f"{int(clip_end)}s",
+        }
+    else:
+        max_dur = audio_item.get("max_duration_seconds")
+        if isinstance(max_dur, (int, float)) and not isinstance(max_dur, bool) and max_dur > 0:
+            part["audioMetadata"] = {
+                "startOffset": "0s",
+                "endOffset": f"{int(max_dur)}s",
+            }
+    return part
+
+
+def _build_video_part(video_item: Dict[str, Any], video_mode: str, model_name: str) -> Dict[str, Any]:
+    """
+    Builds a Gemini REST Part dict for a video input.
+    HARD INVARIANT: Never emits an unguarded static video part!
+    Every video part MUST use AGENTIC mode (on supported models), AUDIO-only extraction,
+    or TRANSCRIPT-only extraction.
+    """
+    mode = normalize_video_mode(video_mode)
+    if mode == VIDEO_MODE_AGENTIC:
+        if not model_supports_agentic_video(model_name):
+            raise _AgenticVideoUnsupportedError(
+                f"Model '{model_name}' does not support Agentic Video Mode."
+            )
+        file_uri = video_item.get("gemini_file_uri") or video_item.get("uri")
+        mime = (video_item.get("mime_type") or "video/mp4").split(";", 1)[0].strip()
+        if file_uri:
+            file_data: Dict[str, Any] = {"fileUri": str(file_uri)}
+            # YouTube URLs do not require mimeType; uploaded files include it
+            if not video_item.get("is_youtube"):
+                file_data["mimeType"] = mime
+            part: Dict[str, Any] = {"fileData": file_data}
+        else:
+            raw_bytes = video_item.get("data")
+            if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+                raise ValueError("Video item missing both URI and raw bytes.")
+            part = {
+                "inlineData": {
+                    "mimeType": mime,
+                    "data": base64.b64encode(bytes(raw_bytes)).decode("ascii"),
+                }
+            }
+        part["mediaProcessing"] = "AGENTIC"
+        part["mediaResolution"] = {"level": "MEDIA_RESOLUTION_LOW"}
+        return part
+
+    if mode in (VIDEO_MODE_AUDIO_ONLY, VIDEO_MODE_TRANSCRIPT_ONLY):
+        if mode == VIDEO_MODE_AUDIO_ONLY:
+            extracted_audio = video_item.get("extracted_audio")
+            if isinstance(extracted_audio, dict) and (
+                extracted_audio.get("data") or extracted_audio.get("gemini_file_uri") or extracted_audio.get("uri")
+            ):
+                audio_payload = dict(extracted_audio)
+                for key in ("max_duration_seconds", "clip_start_seconds", "clip_end_seconds"):
+                    if video_item.get(key) is not None and audio_payload.get(key) is None:
+                        audio_payload[key] = video_item[key]
+                return _build_audio_part(audio_payload)
+
+        file_uri = video_item.get("gemini_file_uri") or video_item.get("uri")
+        mime = (video_item.get("mime_type") or "video/mp4").split(";", 1)[0].strip()
+        if file_uri:
+            file_data = {"fileUri": str(file_uri)}
+            if not video_item.get("is_youtube"):
+                file_data["mimeType"] = mime
+            part = {"fileData": file_data}
+        else:
+            raw_bytes = video_item.get("data")
+            if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+                raise ValueError("Video item missing both URI and raw bytes.")
+            part = {
+                "inlineData": {
+                    "mimeType": mime,
+                    "data": base64.b64encode(bytes(raw_bytes)).decode("ascii"),
+                }
+            }
+
+        layer = "TRANSCRIPT" if mode == VIDEO_MODE_TRANSCRIPT_ONLY else "AUDIO"
+        video_meta: Dict[str, Any] = {"contentLayers": [layer]}
+        clip_start = video_item.get("clip_start_seconds")
+        clip_end = video_item.get("clip_end_seconds")
+        if (
+            isinstance(clip_start, (int, float)) and not isinstance(clip_start, bool)
+            and isinstance(clip_end, (int, float)) and not isinstance(clip_end, bool)
+            and clip_start >= 0 and clip_end > clip_start
+        ):
+            video_meta["startOffset"] = f"{int(clip_start)}s"
+            video_meta["endOffset"] = f"{int(clip_end)}s"
+        else:
+            max_dur = video_item.get("max_duration_seconds")
+            if isinstance(max_dur, (int, float)) and not isinstance(max_dur, bool) and max_dur > 0:
+                video_meta["startOffset"] = "0s"
+                video_meta["endOffset"] = f"{int(max_dur)}s"
+        part["videoMetadata"] = video_meta
+        return part
+
+    raise ValueError("Refusing to process video without agentic, audio_only, or transcript_only mode.")
+
+
+def _extract_rest_grounding_sources(data: Dict[str, Any]) -> Tuple[bool, List[Dict[str, str]], List[str]]:
+    """Extracts Google Search grounding metadata from a REST generateContent JSON chunk."""
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return False, [], []
+    first = candidates[0] if isinstance(candidates[0], dict) else {}
+    gm = first.get("groundingMetadata") or first.get("grounding_metadata")
+    if not isinstance(gm, dict):
+        return False, [], []
+
+    raw_queries = gm.get("webSearchQueries") or gm.get("web_search_queries")
+    queries: List[str] = []
+    if isinstance(raw_queries, list):
+        for q in raw_queries:
+            if isinstance(q, str) and q.strip():
+                queries.append(q.strip())
+
+    raw_chunks = gm.get("groundingChunks") or gm.get("grounding_chunks")
+    sources: List[Dict[str, str]] = []
+    seen_uris = set()
+    if isinstance(raw_chunks, list):
+        for chunk in raw_chunks:
+            if not isinstance(chunk, dict):
+                continue
+            web = chunk.get("web")
+            if not isinstance(web, dict):
+                continue
+            uri = web.get("uri")
+            if not isinstance(uri, str) or not uri.strip():
+                continue
+            clean_uri = uri.strip()
+            if clean_uri in seen_uris:
+                continue
+            seen_uris.add(clean_uri)
+            title = str(web.get("title") or "").strip()
+            if not title:
+                try:
+                    netloc = urllib.parse.urlparse(clean_uri).netloc
+                    title = netloc[4:] if netloc.startswith("www.") else (netloc or "Source")
+                except Exception:
+                    title = "Source"
+            sources.append({"title": title, "uri": clean_uri})
+            if len(sources) >= 5:
+                break
+
+    has_meta = isinstance(raw_queries, list) or isinstance(raw_chunks, list)
+    return has_meta, sources, queries
+
+
+def _extract_rest_chunk_text(data: Dict[str, Any]) -> str:
+    """Safely extracts non-thought text parts from a REST generateContent JSON chunk."""
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    first = candidates[0] if isinstance(candidates[0], dict) else {}
+    content = first.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list):
+        return ""
+    pieces: List[str] = []
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        if p.get("thought") is True:
+            continue
+        txt = p.get("text")
+        if isinstance(txt, str) and txt:
+            pieces.append(txt)
+    return "".join(pieces)
+
+
+def _format_rest_api_error_message(status: int, resp_text: str) -> str:
+    """Formats a concise HTTP error message from a Gemini REST JSON error body."""
+    err_msg = f"{status}: {resp_text}"
+    try:
+        err_json = json.loads(resp_text)
+        err_obj = err_json.get("error", {}) if isinstance(err_json, dict) else {}
+        status_str = err_obj.get("status", "")
+        message_str = err_obj.get("message", "")
+        if status_str or message_str:
+            err_msg = f"{status} {status_str}: {message_str}".strip()
+    except Exception:
+        pass
+    return err_msg
+
+
+def _compute_total_media_duration(
+    videos: Optional[List[Dict[str, Any]]],
+    audio: Optional[List[Dict[str, Any]]],
+) -> Optional[float]:
+    total = 0.0
+    found = False
+    for item in (videos or []):
+        if not isinstance(item, dict):
+            continue
+        d = item.get("clipped_duration_seconds")
+        if d is None:
+            d = item.get("duration_seconds")
+        if isinstance(d, (int, float)) and not isinstance(d, bool) and d > 0:
+            total += float(d)
+            found = True
+    for item in (audio or []):
+        if not isinstance(item, dict):
+            continue
+        d = item.get("clipped_duration_seconds")
+        if d is None:
+            d = item.get("duration_seconds")
+        if isinstance(d, (int, float)) and not isinstance(d, bool) and d > 0:
+            total += float(d)
+            found = True
+    return total if found else None
+
+
+async def _execute_gemini_media_request(
+    model_name: str,
+    prompt: str,
+    system_prompt: str,
+    history: List[Dict[str, str]],
+    images: Optional[List[Dict[str, Any]]] = None,
+    audio: Optional[List[Dict[str, Any]]] = None,
+    videos: Optional[List[Dict[str, Any]]] = None,
+    video_mode: Optional[str] = None,
+    temperature: Optional[float] = None,
+    timeout: Optional[float] = None,
+    use_google_search: bool = False,
+    metadata: Optional[Dict[str, Any]] = None,
+    stream_total_timeout: Optional[float] = None,
+    api_key: Optional[str] = None,
+) -> str:
+    """
+    Executes a streaming v1beta REST generateContent request carrying audio and/or video inputs.
+    Ensures mediaProcessing='AGENTIC' or videoMetadata.contentLayers=['AUDIO'|'TRANSCRIPT'] is
+    strictly enforced and never stripped/degraded to static full-video frame extraction.
+    """
+    if aiohttp is None:
+        raise RuntimeError("aiohttp is not installed, so audio/video requests cannot run.")
+
+    resolved_key = api_key or os.getenv("GEMINI_API_KEY")
+    if not resolved_key:
+        raise RuntimeError("GEMINI_API_KEY is missing.")
+
+    has_videos = bool(videos)
+    effective_video_mode: Optional[str] = None
+    if has_videos:
+        effective_video_mode = normalize_video_mode(video_mode or VIDEO_MODE_AGENTIC)
+        if effective_video_mode not in (VIDEO_MODE_AGENTIC, VIDEO_MODE_AUDIO_ONLY, VIDEO_MODE_TRANSCRIPT_ONLY):
+            raise ValueError("Video processing is disabled or invalid.")
+        if effective_video_mode == VIDEO_MODE_AGENTIC and not model_supports_agentic_video(model_name):
+            raise _AgenticVideoUnsupportedError(
+                f"Model '{model_name}' does not support Agentic Video Mode."
+            )
+
+    # Convert history to REST contents format (text-only history)
+    contents: List[Dict[str, Any]] = []
+    for msg in history or []:
+        role = "user" if msg.get("role") == "user" else "model"
+        contents.append({"role": role, "parts": [{"text": msg.get("content", "")}]})
+
+    # Place media parts BEFORE the final text prompt per Gemini video understanding docs
+    user_parts: List[Dict[str, Any]] = []
+    for vid in (videos or []):
+        user_parts.append(_build_video_part(vid, effective_video_mode or VIDEO_MODE_AGENTIC, model_name))
+    for aud in (audio or []):
+        user_parts.append(_build_audio_part(aud))
+    for img in (images or []):
+        raw_img = img.get("data") if isinstance(img, dict) else None
+        if isinstance(raw_img, (bytes, bytearray)) and raw_img:
+            user_parts.append({
+                "inlineData": {
+                    "mimeType": img.get("mime_type", "image/png"),
+                    "data": base64.b64encode(bytes(raw_img)).decode("ascii"),
+                }
+            })
+    user_parts.append({"text": prompt})
+    contents.append({"role": "user", "parts": user_parts})
+
+    temp = 0.7 if temperature is None else temperature
+    payload: Dict[str, Any] = {
+        "contents": contents,
+        "systemInstruction": {"parts": [{"text": system_prompt or ""}]},
+        "generationConfig": {"temperature": temp},
+    }
+    if use_google_search:
+        payload["tools"] = [{"googleSearch": {}}]
+        print("Google Search Grounding: ON")
+
+    clean_model = model_name.strip()
+    if clean_model.lower().startswith("models/"):
+        clean_model = clean_model[len("models/"):]
+    url = GEMINI_STREAM_GENERATE_CONTENT_API_URL_TEMPLATE.format(model=urllib.parse.quote(clean_model, safe=""))
+    headers = {
+        "x-goog-api-key": resolved_key,
+        "Content-Type": "application/json",
+    }
+
+    ttft_timeout = timeout if (timeout and timeout > 0) else None
+    if has_videos:
+        ttft_timeout = max(ttft_timeout or 0.0, DEFAULT_VIDEO_REQUEST_TIMEOUT)
+    total_timeout = (
+        stream_total_timeout
+        if stream_total_timeout is not None
+        else (max(120.0, ttft_timeout * 3.0) if ttft_timeout else None)
+    )
+    inter_chunk_timeout = max(ttft_timeout, 20.0) if ttft_timeout else None
+    client_timeout = aiohttp.ClientTimeout(total=total_timeout if total_timeout else None)
+
+    media_desc_bits: List[str] = []
+    if videos:
+        media_desc_bits.append(f"{len(videos)} video(s) [{effective_video_mode}]")
+    if audio:
+        media_desc_bits.append(f"{len(audio)} audio clip(s)")
+    if images:
+        media_desc_bits.append(f"{len(images)} image(s)")
+    print(f"Sending media request to Gemini v1beta API (Model: {clean_model}) with {', '.join(media_desc_bits)}...")
+
+    collected_text_parts: List[str] = []
+    any_grounding_meta = False
+    merged_sources: List[Dict[str, str]] = []
+    seen_source_uris = set()
+    merged_queries: List[str] = []
+    seen_queries = set()
+    latest_usage: Optional[Dict[str, Any]] = None
+    last_data: Optional[Dict[str, Any]] = None
+    received_first_chunk = False
+    ttft_deadline = (time.monotonic() + ttft_timeout) if ttft_timeout else None
+    total_deadline = (time.monotonic() + total_timeout) if total_timeout else None
+
+    async with aiohttp.ClientSession(timeout=client_timeout) as session:
+        open_coro = session.post(url, headers=headers, json=payload).__aenter__()
+        resp = await (asyncio.wait_for(open_coro, timeout=ttft_timeout) if ttft_timeout else open_coro)
+        try:
+            if resp.status >= 400:
+                resp_text = await resp.text()
+                err_msg = _format_rest_api_error_message(resp.status, resp_text)
+                lowered_err = err_msg.lower()
+                if resp.status == 400 and has_videos:
+                    if effective_video_mode == VIDEO_MODE_AGENTIC and any(
+                        k in lowered_err
+                        for k in ("mediaprocessing", "media_processing", "agentic", "processing mode", "not supported")
+                    ):
+                        raise _AgenticVideoUnsupportedError(err_msg)
+                    if effective_video_mode == VIDEO_MODE_AUDIO_ONLY and any(
+                        k in lowered_err
+                        for k in ("contentlayers", "content_layers", "videometadata", "video_metadata", "not supported")
+                    ):
+                        raise _AudioOnlyRejectedByApiError(err_msg)
+                    if effective_video_mode == VIDEO_MODE_TRANSCRIPT_ONLY and any(
+                        k in lowered_err
+                        for k in ("contentlayers", "content_layers", "transcript", "videometadata", "video_metadata", "not supported")
+                    ):
+                        raise _TranscriptOnlyRejectedByApiError(err_msg)
+                raise RuntimeError(err_msg)
+
+            content_stream = resp.content
+            while True:
+                if not received_first_chunk:
+                    step_timeout = None
+                    if ttft_deadline is not None:
+                        step_timeout = ttft_deadline - time.monotonic()
+                        if step_timeout <= 0:
+                            raise asyncio.TimeoutError(f"TTFT timed out after {ttft_timeout:g}s")
+                else:
+                    step_timeout = None
+                    if total_deadline is not None:
+                        rem_total = total_deadline - time.monotonic()
+                        if rem_total <= 0:
+                            raise asyncio.TimeoutError("Gemini stream stalled mid-response")
+                        step_timeout = min(inter_chunk_timeout, rem_total) if inter_chunk_timeout else rem_total
+
+                try:
+                    raw_line = await (
+                        asyncio.wait_for(content_stream.readline(), timeout=step_timeout)
+                        if step_timeout is not None
+                        else content_stream.readline()
+                    )
+                except (asyncio.TimeoutError, TimeoutError):
+                    if not received_first_chunk:
+                        raise asyncio.TimeoutError(f"TTFT timed out after {ttft_timeout:g}s")
+                    raise asyncio.TimeoutError("Gemini stream stalled mid-response")
+
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                payload_str = line[5:].strip()
+                if not payload_str or payload_str == "[DONE]":
+                    continue
+                try:
+                    chunk_data = json.loads(payload_str)
+                except Exception:
+                    continue
+                if not isinstance(chunk_data, dict):
+                    continue
+
+                received_first_chunk = True
+                last_data = chunk_data
+                chunk_usage = extract_usage_from_gemini_response(chunk_data)
+                if chunk_usage is not None:
+                    latest_usage = chunk_usage
+                piece = _extract_rest_chunk_text(chunk_data)
+                if piece:
+                    collected_text_parts.append(piece)
+
+                if use_google_search:
+                    has_meta, chunk_sources, chunk_queries = _extract_rest_grounding_sources(chunk_data)
+                    if has_meta:
+                        any_grounding_meta = True
+                    for q in chunk_queries:
+                        if q not in seen_queries:
+                            seen_queries.add(q)
+                            merged_queries.append(q)
+                    for s in chunk_sources:
+                        uri = s.get("uri")
+                        if uri and uri not in seen_source_uris and len(merged_sources) < 5:
+                            seen_source_uris.add(uri)
+                            merged_sources.append(s)
+        finally:
+            await resp.__aexit__(None, None, None)
+
+    print(f"Successfully received media response from Gemini v1beta API ({clean_model}).")
+    result_text = "".join(collected_text_parts).strip()
+    effective_metadata = metadata if metadata is not None else _ACTIVE_GEMINI_METADATA.get()
+    did_search = (
+        (bool(merged_queries or merged_sources) if any_grounding_meta else bool(result_text))
+        if use_google_search
+        else False
+    )
+    if use_google_search and (result_text or any_grounding_meta) and effective_metadata is not None:
+        effective_metadata["grounding_used"] = did_search
+        effective_metadata["grounding_method"] = "google"
+        if merged_queries:
+            effective_metadata["google_search_queries"] = merged_queries
+
+    if effective_metadata is not None:
+        total_dur = _compute_total_media_duration(videos, audio)
+        effective_metadata.setdefault("api_calls", []).append(
+            build_api_call_record(
+                stage=effective_metadata.get("_current_stage", "response"),
+                provider="GEMINI",
+                model=clean_model,
+                usage=latest_usage,
+                grounding_used=did_search,
+                grounding_method="google" if did_search else None,
+                grounding_query_count=len(merged_queries) if did_search else 0,
+                input_image_count=len(images) if images else 0,
+                input_audio_count=len(audio) if audio else 0,
+                input_video_count=len(videos) if videos else 0,
+                video_processing_mode=effective_video_mode,
+                media_duration_seconds=total_dur,
+            )
+        )
+
+    if not result_text:
+        if isinstance(last_data, dict):
+            candidates = last_data.get("candidates")
+            if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+                reason = candidates[0].get("finishReason", "UNKNOWN")
+                return f"⚠️ **Gemini Error**: Model returned no text. Finish reason: {reason}."
+        return "⚠️ **Gemini Error**: No candidate responses received from the model."
+
+    if use_google_search and merged_sources:
+        result_text = _append_google_grounding_citations(result_text, merged_sources)
+    return result_text
+
+
 async def get_llm_response(
     prompt: str,
     system_prompt: str,
@@ -666,6 +1341,10 @@ async def get_llm_response(
     grounding: bool = False,
     model_name: Optional[str] = None,
     images: Optional[List[Dict[str, Any]]] = None,
+    audio: Optional[List[Dict[str, Any]]] = None,
+    videos: Optional[List[Dict[str, Any]]] = None,
+    video_mode: Optional[str] = None,
+    allow_fallback: bool = True,
     temperature: Optional[float] = None,
     fallback_model: Optional[str] = None,
     timeout: Optional[float] = None,
@@ -682,9 +1361,13 @@ async def get_llm_response(
         prompt (str): The user's prompt to send to the language model.
         system_prompt (str): The system prompt to set the context for the model.
         history (List[Dict[str, str]]): The conversation history.
-        grounding (bool): Kept for backwards compatibility.
-        model_name (str): The Gemini model to use (e.g. 'gemini-2.5-flash').
+        grounding (bool): Whether to enable native Google Search grounding.
+        model_name (str): The Gemini model to use (e.g. 'gemini-4-hydrogen').
         images (Optional[List[Dict[str, Any]]]): Optional list of image dicts with 'data' and 'mime_type'.
+        audio (Optional[List[Dict[str, Any]]]): Optional list of audio dicts ('data' or 'gemini_file_uri').
+        videos (Optional[List[Dict[str, Any]]]): Optional list of video dicts ('uri', 'data', or 'gemini_file_uri').
+        video_mode (Optional[str]): 'agentic' or 'audio_only' (never static full video).
+        allow_fallback (bool): Whether to switch to fallback_model on transient errors.
         temperature (Optional[float]): Model temperature (defaults to 0.7).
         fallback_model (Optional[str]): Gemini model to fall back to if primary model is overloaded/times out.
         timeout (Optional[float]): Timeout in seconds for the primary model request.
@@ -708,39 +1391,184 @@ async def get_llm_response(
     active_timeout = timeout if timeout is not None else _get_default_timeout()
     active_fallback_timeout = fallback_timeout if fallback_timeout is not None else _get_default_fallback_timeout()
 
+    has_videos = bool(videos)
+    has_audio = bool(audio)
+    use_media_rest = has_videos or has_audio
+    effective_video_mode: Optional[str] = None
+
+    if has_videos:
+        effective_video_mode = normalize_video_mode(video_mode or VIDEO_MODE_AGENTIC)
+        if effective_video_mode == VIDEO_MODE_OFF:
+            return "🚫 **Video Processing Disabled**: Video processing is currently turned off by an administrator."
+        if metadata is not None:
+            metadata["video_processing_mode"] = effective_video_mode
+        if active_timeout and active_timeout > 0:
+            active_timeout = max(active_timeout, DEFAULT_VIDEO_REQUEST_TIMEOUT)
+        if active_fallback_timeout and active_fallback_timeout > 0:
+            active_fallback_timeout = max(active_fallback_timeout, DEFAULT_VIDEO_REQUEST_TIMEOUT)
+
     # Check if a previous step in this response interaction already switched to fallback.
     # If so, do NOT attempt the primary model again; use the fallback model directly with fallback_timeout.
     already_fallen_back = bool(metadata and metadata.get("fallback_used"))
 
-    try:
-        client = genai.Client(api_key=api_key)
-    except Exception as e:
-        print(f"Error initializing Gemini client: {e}")
-        return f"⚠️ **Gemini Client Error**: {e}"
+    def _set_agentic_fallback_signal(stage: str, reason: str, target_primary: str, target_fb: Optional[str]) -> str:
+        fb_supports = bool(target_fb and model_supports_agentic_video(target_fb))
+        if metadata is not None:
+            metadata["provider"] = "GEMINI"
+            metadata["model"] = target_primary
+            metadata["primary_model"] = target_primary
+            metadata["fallback_model"] = target_fb
+            metadata["video_processing_mode"] = effective_video_mode
+            metadata["agentic_fallback_required"] = {
+                "stage": stage,
+                "primary_model": target_primary,
+                "fallback_model": target_fb,
+                "fallback_supports_agentic": fb_supports,
+                "reason": reason,
+            }
+            if stage == "fallback_unsupported":
+                metadata["fallback_reason"] = reason
+        if stage == "fallback_unsupported":
+            return (
+                f"⚠️ Primary model `{target_primary}` failed ({reason}), and fallback model `{target_fb}` "
+                "does not support **Agentic Video Mode**. Full static video processing is disabled to protect API costs.\n"
+                "Choose whether to process **Audio Only** or **Retry** on the preferred model."
+            )
+        if stage == "api_rejected_agentic":
+            return (
+                f"⚠️ Model `{target_primary}` rejected **Agentic Video Mode** ({reason}). "
+                "Full static video processing is disabled to protect API costs.\n"
+                "Choose whether to process **Audio Only** instead."
+            )
+        return (
+            f"⚠️ Selected model `{target_primary}` does not support **Agentic Video Mode**. "
+            "Full static video processing is disabled to protect API costs.\n"
+            "Choose whether to process **Audio Only** instead."
+        )
+
+    # Pre-check agentic support BEFORE any file uploads or API calls
+    if has_videos and effective_video_mode == VIDEO_MODE_AGENTIC:
+        check_target = (
+            (metadata.get("fallback_model") or metadata.get("model") or active_fallback)
+            if (already_fallen_back and active_fallback)
+            else active_model
+        )
+        if not model_supports_agentic_video(check_target):
+            stage = "fallback_unsupported" if (already_fallen_back and active_fallback) else "primary_unsupported"
+            return _set_agentic_fallback_signal(
+                stage=stage,
+                reason=f"`{check_target}` does not support Agentic Video Mode",
+                target_primary=active_model,
+                target_fb=active_fallback,
+            )
+
+    client: Any = None
+    if not use_media_rest:
+        try:
+            client = genai.Client(api_key=api_key)
+        except Exception as e:
+            print(f"Error initializing Gemini client: {e}")
+            return f"⚠️ **Gemini Client Error**: {e}"
 
     extra_exec_kwargs: Dict[str, Any] = {}
     if grounding:
         extra_exec_kwargs["use_google_search"] = True
         extra_exec_kwargs["metadata"] = metadata
 
+    uploaded_file_names: List[str] = []
     meta_token = _ACTIVE_GEMINI_METADATA.set(metadata)
     try:
-        if already_fallen_back and active_fallback:
-            target_model = metadata.get("fallback_model") or metadata.get("model") or active_fallback
-            print(f"Subsequent request step: Using fallback model '{target_model}' directly (Timeout: {active_fallback_timeout}s).")
-            try:
-                res = await _execute_gemini_request(
-                    client=client,
+        # Upload oversized local audio/video items via Gemini Files API (avoiding >20MB inline payloads)
+        if use_media_rest:
+            for item_list, default_name in ((videos, "video"), (audio, "audio")):
+                for idx, item in enumerate(item_list or []):
+                    if not isinstance(item, dict):
+                        continue
+                    # Skip upload if already uploaded, external URI (e.g. YouTube), or audio-only extracted clip
+                    if item.get("gemini_file_uri") or item.get("uri"):
+                        continue
+                    if item_list is videos and effective_video_mode == VIDEO_MODE_AUDIO_ONLY:
+                        ext_aud = item.get("extracted_audio")
+                        if isinstance(ext_aud, dict) and (ext_aud.get("data") or ext_aud.get("gemini_file_uri")):
+                            ext_data = ext_aud.get("data")
+                            if (
+                                isinstance(ext_data, (bytes, bytearray))
+                                and len(ext_data) > INLINE_MEDIA_MAX_BYTES
+                                and not ext_aud.get("gemini_file_uri")
+                            ):
+                                uploaded = await upload_gemini_file(
+                                    bytes(ext_data),
+                                    ext_aud.get("mime_type", "audio/mp3"),
+                                    display_name=ext_aud.get("filename") or f"{default_name}_{idx}",
+                                    api_key=api_key,
+                                )
+                                ext_aud["gemini_file_uri"] = uploaded["uri"]
+                                ext_aud["gemini_file_name"] = uploaded["name"]
+                                ext_aud.pop("data", None)
+                                uploaded_file_names.append(uploaded["name"])
+                            continue
+                    raw_data = item.get("data")
+                    if isinstance(raw_data, (bytes, bytearray)) and len(raw_data) > INLINE_MEDIA_MAX_BYTES:
+                        try:
+                            uploaded = await upload_gemini_file(
+                                bytes(raw_data),
+                                item.get("mime_type") or ("video/mp4" if item_list is videos else "audio/mp3"),
+                                display_name=item.get("filename") or f"{default_name}_{idx}",
+                                api_key=api_key,
+                            )
+                            item["gemini_file_uri"] = uploaded["uri"]
+                            item["gemini_file_name"] = uploaded["name"]
+                            item.pop("data", None)
+                            if uploaded.get("video_duration_seconds") and not item.get("duration_seconds"):
+                                item["duration_seconds"] = uploaded["video_duration_seconds"]
+                            uploaded_file_names.append(uploaded["name"])
+                        except Exception as up_err:
+                            print(f"Gemini Files API upload error: {up_err}")
+                            return f"⚠️ **Gemini Files Upload Error**: {up_err}"
+
+        async def _call_target(target_model: str, target_timeout: Optional[float]) -> str:
+            if use_media_rest:
+                return await _execute_gemini_media_request(
                     model_name=target_model,
                     prompt=prompt,
                     system_prompt=system_prompt,
                     history=history,
                     images=images,
+                    audio=audio,
+                    videos=videos,
+                    video_mode=effective_video_mode,
                     temperature=temperature,
-                    timeout=active_fallback_timeout,
-                    **extra_exec_kwargs
+                    timeout=target_timeout,
+                    use_google_search=bool(grounding),
+                    metadata=metadata,
+                    api_key=api_key,
                 )
-                return res
+            return await _execute_gemini_request(
+                client=client,
+                model_name=target_model,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                history=history,
+                images=images,
+                temperature=temperature,
+                timeout=target_timeout,
+                **extra_exec_kwargs
+            )
+
+        if already_fallen_back and active_fallback:
+            target_model = metadata.get("fallback_model") or metadata.get("model") or active_fallback
+            print(f"Subsequent request step: Using fallback model '{target_model}' directly (Timeout: {active_fallback_timeout}s).")
+            try:
+                return await _call_target(target_model, active_fallback_timeout)
+            except _AgenticVideoUnsupportedError as ag_err:
+                return _set_agentic_fallback_signal("api_rejected_agentic", str(ag_err), active_model, active_fallback)
+            except _AudioOnlyRejectedByApiError as ao_err:
+                return f"⚠️ **Audio-Only Video Error**: Model `{target_model}` rejected audio-only layer extraction ({ao_err})."
+            except _TranscriptOnlyRejectedByApiError as tr_err:
+                return (
+                    f"⚠️ **Transcript-Only Video Error**: Model `{target_model}` rejected transcript-only extraction "
+                    f"({tr_err}). Full static video processing is disabled to protect API costs."
+                )
             except Exception as fallback_exc:
                 print(f"Gemini fallback model '{target_model}' failed on subsequent step: {fallback_exc}")
                 return _format_gemini_error(fallback_exc, target_model, active_fallback_timeout)
@@ -765,20 +1593,22 @@ async def get_llm_response(
 
         while True:
             try:
-                res = await _execute_gemini_request(
-                    client=client,
-                    model_name=active_model,
-                    prompt=prompt,
-                    system_prompt=system_prompt,
-                    history=history,
-                    images=images,
-                    temperature=temperature,
-                    timeout=attempt_timeout,
-                    **extra_exec_kwargs
-                )
+                res = await _call_target(active_model, attempt_timeout)
                 if metadata is not None:
                     metadata["primary_retries"] = retries_attempted
                 return res
+            except _AgenticVideoUnsupportedError as ag_err:
+                return _set_agentic_fallback_signal("api_rejected_agentic", str(ag_err), active_model, active_fallback)
+            except _AudioOnlyRejectedByApiError as ao_err:
+                return (
+                    f"⚠️ **Audio-Only Video Error**: Model `{active_model}` rejected audio-only video extraction "
+                    f"({ao_err}). Full static video processing is disabled to protect API costs."
+                )
+            except _TranscriptOnlyRejectedByApiError as tr_err:
+                return (
+                    f"⚠️ **Transcript-Only Video Error**: Model `{active_model}` rejected transcript-only video extraction "
+                    f"({tr_err}). Full static video processing is disabled to protect API costs."
+                )
             except Exception as exc:
                 error_msg = str(exc)
                 print(f"Gemini API Exception ({active_model}): {error_msg}")
@@ -804,13 +1634,28 @@ async def get_llm_response(
 
         assert primary_exc is not None
         can_fallback = (
-            bool(active_fallback)
+            bool(allow_fallback)
+            and bool(active_fallback)
             and active_fallback.strip().lower() != active_model.strip().lower()
             and _is_transient_or_overload_error(primary_exc)
         )
 
         if can_fallback:
             short_reason = _classify_fallback_reason(primary_exc, timeout=active_timeout, retries=retries_attempted)
+
+            # Never silently fall back from agentic video mode to a non-agentic model!
+            if (
+                has_videos
+                and effective_video_mode == VIDEO_MODE_AGENTIC
+                and not model_supports_agentic_video(active_fallback)
+            ):
+                return _set_agentic_fallback_signal(
+                    stage="fallback_unsupported",
+                    reason=short_reason,
+                    target_primary=active_model,
+                    target_fb=active_fallback,
+                )
+
             print(f"Primary model '{active_model}' failed ({short_reason}). Attempting fallback to '{active_fallback}' (Timeout: {active_fallback_timeout}s)...")
 
             if status_callback:
@@ -821,17 +1666,7 @@ async def get_llm_response(
 
             pre_fb_len = len(metadata.get("api_calls", [])) if metadata is not None else 0
             try:
-                fallback_res = await _execute_gemini_request(
-                    client=client,
-                    model_name=active_fallback,
-                    prompt=prompt,
-                    system_prompt=system_prompt,
-                    history=history,
-                    images=images,
-                    temperature=temperature,
-                    timeout=active_fallback_timeout,
-                    **extra_exec_kwargs
-                )
+                fallback_res = await _call_target(active_fallback, active_fallback_timeout)
 
                 if metadata is not None:
                     metadata["model"] = active_fallback
@@ -846,6 +1681,18 @@ async def get_llm_response(
                 print(f"Successfully received response from fallback Gemini model '{active_fallback}'.")
                 return fallback_res
 
+            except _AgenticVideoUnsupportedError as ag_err:
+                return _set_agentic_fallback_signal("fallback_unsupported", short_reason or str(ag_err), active_model, active_fallback)
+            except _AudioOnlyRejectedByApiError as ao_err:
+                return (
+                    f"⚠️ **Audio-Only Video Error**: Fallback model `{active_fallback}` rejected audio-only extraction "
+                    f"({ao_err}). Full static video processing is disabled to protect API costs."
+                )
+            except _TranscriptOnlyRejectedByApiError as tr_err:
+                return (
+                    f"⚠️ **Transcript-Only Video Error**: Fallback model `{active_fallback}` rejected transcript-only extraction "
+                    f"({tr_err}). Full static video processing is disabled to protect API costs."
+                )
             except Exception as fallback_exc:
                 print(f"Gemini fallback model '{active_fallback}' also failed: {fallback_exc}")
                 return _format_fallback_failure(
@@ -859,6 +1706,15 @@ async def get_llm_response(
 
         return _format_gemini_error(primary_exc, active_model, active_timeout)
     finally:
+        if uploaded_file_names:
+            if metadata is not None and metadata.get("agentic_fallback_required"):
+                pending = metadata.setdefault("pending_gemini_files", [])
+                for fn in uploaded_file_names:
+                    if fn not in pending:
+                        pending.append(fn)
+            else:
+                for fn in uploaded_file_names:
+                    await delete_gemini_file(fn, api_key=api_key)
         _ACTIVE_GEMINI_METADATA.reset(meta_token)
 
 
