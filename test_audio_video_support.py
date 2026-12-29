@@ -735,7 +735,22 @@ class TestGeminiVideoClient(unittest.TestCase):
         )
         self.assertEqual(p_ag["mediaProcessing"], "AGENTIC")
         self.assertEqual(p_ag["mediaResolution"], {"level": "MEDIA_RESOLUTION_LOW"})
-        self.assertNotIn("mimeType", p_ag["fileData"])
+        self.assertEqual(p_ag["fileData"]["mimeType"], "video/mp4")
+
+        # Blank or semicolon-only mime_type falls back to video/mp4; codec suffix is stripped
+        p_blank = llm_client_gemini._build_video_part(
+            {"uri": "https://www.youtube.com/watch?v=9hE5-98ZeCg", "is_youtube": True, "mime_type": " ; codecs=vp9"},
+            media_utils.VIDEO_MODE_AGENTIC,
+            "gemini-3.5-flash-lite",
+        )
+        self.assertEqual(p_blank["fileData"]["mimeType"], "video/mp4")
+
+        p_webm = llm_client_gemini._build_video_part(
+            {"uri": "https://www.youtube.com/watch?v=9hE5-98ZeCg", "is_youtube": True, "mime_type": "video/webm; codecs=vp9"},
+            media_utils.VIDEO_MODE_AGENTIC,
+            "gemini-3.5-flash-lite",
+        )
+        self.assertEqual(p_webm["fileData"]["mimeType"], "video/webm")
 
         # Audio-only payload uses contentLayers=["AUDIO"] + endOffset
         p_ao = llm_client_gemini._build_video_part(
@@ -743,6 +758,7 @@ class TestGeminiVideoClient(unittest.TestCase):
             media_utils.VIDEO_MODE_AUDIO_ONLY,
             "gemini-2.5-flash-lite",
         )
+        self.assertEqual(p_ao["fileData"]["mimeType"], "video/mp4")
         self.assertEqual(
             p_ao["videoMetadata"],
             {"contentLayers": ["AUDIO"], "startOffset": "0s", "endOffset": "300s"},
@@ -1021,6 +1037,7 @@ class TestGeminiVideoClient(unittest.TestCase):
             media_utils.VIDEO_MODE_TRANSCRIPT_ONLY,
             "gemini-2.5-flash-lite",
         )
+        self.assertEqual(p_tr["fileData"]["mimeType"], "video/mp4")
         self.assertEqual(
             p_tr["videoMetadata"],
             {"contentLayers": ["TRANSCRIPT"], "startOffset": "720s", "endOffset": "840s"},

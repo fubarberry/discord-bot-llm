@@ -896,12 +896,10 @@ def _build_video_part(video_item: Dict[str, Any], video_mode: str, model_name: s
                 f"Model '{model_name}' does not support Agentic Video Mode."
             )
         file_uri = video_item.get("gemini_file_uri") or video_item.get("uri")
-        mime = (video_item.get("mime_type") or "video/mp4").split(";", 1)[0].strip()
+        mime = (video_item.get("mime_type") or "video/mp4").split(";", 1)[0].strip() or "video/mp4"
         if file_uri:
-            file_data: Dict[str, Any] = {"fileUri": str(file_uri)}
-            # YouTube URLs do not require mimeType; uploaded files include it
-            if not video_item.get("is_youtube"):
-                file_data["mimeType"] = mime
+            # Gemini v1beta requires fileData.mimeType whenever mediaProcessing is specified, including YouTube URLs
+            file_data: Dict[str, Any] = {"fileUri": str(file_uri), "mimeType": mime}
             part: Dict[str, Any] = {"fileData": file_data}
         else:
             raw_bytes = video_item.get("data")
@@ -930,11 +928,10 @@ def _build_video_part(video_item: Dict[str, Any], video_mode: str, model_name: s
                 return _build_audio_part(audio_payload)
 
         file_uri = video_item.get("gemini_file_uri") or video_item.get("uri")
-        mime = (video_item.get("mime_type") or "video/mp4").split(";", 1)[0].strip()
+        mime = (video_item.get("mime_type") or "video/mp4").split(";", 1)[0].strip() or "video/mp4"
         if file_uri:
-            file_data = {"fileUri": str(file_uri)}
-            if not video_item.get("is_youtube"):
-                file_data["mimeType"] = mime
+            # Gemini v1beta requires fileData.mimeType alongside videoMetadata/mediaProcessing, including YouTube URLs
+            file_data = {"fileUri": str(file_uri), "mimeType": mime}
             part = {"fileData": file_data}
         else:
             raw_bytes = video_item.get("data")
