@@ -34,6 +34,7 @@ GEMINI_STREAM_GENERATE_CONTENT_API_URL_TEMPLATE = "https://generativelanguage.go
 GEMINI_FILES_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
 GEMINI_FILES_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_VIDEO_REQUEST_TIMEOUT = 60.0
+MAX_SSE_LINE_BYTES = 16 * 1024 * 1024
 DEFAULT_GEMINI_IMAGE_MODEL = "gemini-nano-banana-3"
 MAX_IMAGE_GENERATION_SIZE = "1K"
 MAX_IMAGE_GENERATION_INPUT_IMAGES = 2
@@ -1190,10 +1191,56 @@ async def _execute_gemini_media_request(
     merged_queries: List[str] = []
     seen_queries = set()
     latest_usage: Optional[Dict[str, Any]] = None
-    last_data: Optional[Dict[str, Any]] = None
-    received_first_chunk = False
+    last_finish_reason: Optional[str] = None
+    received_any_bytes = False
     ttft_deadline = (time.monotonic() + ttft_timeout) if ttft_timeout else None
     total_deadline = (time.monotonic() + total_timeout) if total_timeout else None
+
+    def _sse_limit_error() -> RuntimeError:
+        if MAX_SSE_LINE_BYTES >= 1024 * 1024:
+            return RuntimeError(f"Gemini SSE event exceeded {MAX_SSE_LINE_BYTES // (1024 * 1024)} MB safety limit.")
+        return RuntimeError(f"Gemini SSE event exceeded {MAX_SSE_LINE_BYTES} byte safety limit.")
+
+    def _process_sse_line(raw_line: bytes) -> None:
+        nonlocal latest_usage, last_finish_reason, any_grounding_meta
+        line = raw_line.decode("utf-8", errors="ignore").strip()
+        if not line or not line.startswith("data:"):
+            return
+        payload_str = line[5:].strip()
+        if not payload_str or payload_str == "[DONE]":
+            return
+        try:
+            chunk_data = json.loads(payload_str)
+        except Exception:
+            return
+        if not isinstance(chunk_data, dict):
+            return
+
+        candidates = chunk_data.get("candidates")
+        if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+            fr = candidates[0].get("finishReason")
+            if fr:
+                last_finish_reason = str(fr)
+        chunk_usage = extract_usage_from_gemini_response(chunk_data)
+        if chunk_usage is not None:
+            latest_usage = chunk_usage
+        piece = _extract_rest_chunk_text(chunk_data)
+        if piece:
+            collected_text_parts.append(piece)
+
+        if use_google_search:
+            has_meta, chunk_sources, chunk_queries = _extract_rest_grounding_sources(chunk_data)
+            if has_meta:
+                any_grounding_meta = True
+            for q in chunk_queries:
+                if q not in seen_queries:
+                    seen_queries.add(q)
+                    merged_queries.append(q)
+            for s in chunk_sources:
+                uri = s.get("uri")
+                if uri and uri not in seen_source_uris and len(merged_sources) < 5:
+                    seen_source_uris.add(uri)
+                    merged_sources.append(s)
 
     async with aiohttp.ClientSession(timeout=client_timeout) as session:
         open_coro = session.post(url, headers=headers, json=payload).__aenter__()
@@ -1222,8 +1269,18 @@ async def _execute_gemini_media_request(
                 raise RuntimeError(err_msg)
 
             content_stream = resp.content
+            readany_fn = getattr(content_stream, "readany", None)
+            read_fn = getattr(content_stream, "read", None)
+            if callable(readany_fn):
+                next_chunk_fn = readany_fn
+            elif callable(read_fn):
+                next_chunk_fn = lambda: read_fn(65536)
+            else:
+                next_chunk_fn = content_stream.readline
+
+            line_buf = bytearray()
             while True:
-                if not received_first_chunk:
+                if not received_any_bytes:
                     step_timeout = None
                     if ttft_deadline is not None:
                         step_timeout = ttft_deadline - time.monotonic()
@@ -1238,53 +1295,37 @@ async def _execute_gemini_media_request(
                         step_timeout = min(inter_chunk_timeout, rem_total) if inter_chunk_timeout else rem_total
 
                 try:
-                    raw_line = await (
-                        asyncio.wait_for(content_stream.readline(), timeout=step_timeout)
+                    chunk = await (
+                        asyncio.wait_for(next_chunk_fn(), timeout=step_timeout)
                         if step_timeout is not None
-                        else content_stream.readline()
+                        else next_chunk_fn()
                     )
                 except (asyncio.TimeoutError, TimeoutError):
-                    if not received_first_chunk:
+                    if not received_any_bytes:
                         raise asyncio.TimeoutError(f"TTFT timed out after {ttft_timeout:g}s")
                     raise asyncio.TimeoutError("Gemini stream stalled mid-response")
 
-                if not raw_line:
+                if not chunk:
+                    if line_buf:
+                        if len(line_buf) > MAX_SSE_LINE_BYTES:
+                            raise _sse_limit_error()
+                        _process_sse_line(bytes(line_buf))
+                        line_buf.clear()
                     break
-                line = raw_line.decode("utf-8", errors="ignore").strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                payload_str = line[5:].strip()
-                if not payload_str or payload_str == "[DONE]":
-                    continue
-                try:
-                    chunk_data = json.loads(payload_str)
-                except Exception:
-                    continue
-                if not isinstance(chunk_data, dict):
-                    continue
 
-                received_first_chunk = True
-                last_data = chunk_data
-                chunk_usage = extract_usage_from_gemini_response(chunk_data)
-                if chunk_usage is not None:
-                    latest_usage = chunk_usage
-                piece = _extract_rest_chunk_text(chunk_data)
-                if piece:
-                    collected_text_parts.append(piece)
-
-                if use_google_search:
-                    has_meta, chunk_sources, chunk_queries = _extract_rest_grounding_sources(chunk_data)
-                    if has_meta:
-                        any_grounding_meta = True
-                    for q in chunk_queries:
-                        if q not in seen_queries:
-                            seen_queries.add(q)
-                            merged_queries.append(q)
-                    for s in chunk_sources:
-                        uri = s.get("uri")
-                        if uri and uri not in seen_source_uris and len(merged_sources) < 5:
-                            seen_source_uris.add(uri)
-                            merged_sources.append(s)
+                received_any_bytes = True
+                line_buf.extend(chunk)
+                while True:
+                    nl_idx = line_buf.find(b"\n")
+                    if nl_idx == -1:
+                        break
+                    if nl_idx > MAX_SSE_LINE_BYTES:
+                        raise _sse_limit_error()
+                    raw_line = bytes(line_buf[:nl_idx])
+                    del line_buf[:nl_idx + 1]
+                    _process_sse_line(raw_line)
+                if len(line_buf) > MAX_SSE_LINE_BYTES:
+                    raise _sse_limit_error()
         finally:
             await resp.__aexit__(None, None, None)
 
@@ -1322,11 +1363,8 @@ async def _execute_gemini_media_request(
         )
 
     if not result_text:
-        if isinstance(last_data, dict):
-            candidates = last_data.get("candidates")
-            if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
-                reason = candidates[0].get("finishReason", "UNKNOWN")
-                return f"⚠️ **Gemini Error**: Model returned no text. Finish reason: {reason}."
+        if last_finish_reason:
+            return f"⚠️ **Gemini Error**: Model returned no text. Finish reason: {last_finish_reason}."
         return "⚠️ **Gemini Error**: No candidate responses received from the model."
 
     if use_google_search and merged_sources:

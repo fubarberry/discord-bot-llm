@@ -319,12 +319,13 @@ def _make_mp3_cbr(bitrate_kbps_idx: int = 9, num_bytes: int = 160000) -> bytes:
 
 
 class _FakeAsyncResponse:
-    def __init__(self, status=200, text_body="", headers=None, lines=None, chunks=None):
+    def __init__(self, status=200, text_body="", headers=None, lines=None, chunks=None, raw_chunks=None):
         self.status = status
         self._text_body = text_body
         self.headers = headers or {}
         self._lines = list(lines or [])
         self._chunks = list(chunks or ([text_body.encode("utf-8")] if text_body else []))
+        self._raw_chunks = list(raw_chunks) if raw_chunks is not None else None
         self.content = self
 
     async def __aenter__(self):
@@ -340,6 +341,15 @@ class _FakeAsyncResponse:
         return json.loads(self._text_body)
 
     async def readline(self):
+        if not self._lines:
+            return b""
+        return self._lines.pop(0)
+
+    async def readany(self):
+        if self._raw_chunks is not None:
+            if not self._raw_chunks:
+                return b""
+            return self._raw_chunks.pop(0)
         if not self._lines:
             return b""
         return self._lines.pop(0)
@@ -1051,6 +1061,88 @@ class TestGeminiVideoClient(unittest.TestCase):
                 )
             )
         self.assertIn("Transcript-Only Video Error", res_tr)
+
+    def test_sse_large_thought_signature_line_over_512kb(self):
+        big_sig = "A" * (700 * 1024)
+        event1 = json.dumps({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"thoughtSignature": big_sig},
+                        {"text": "Summary after large thoughtSignature."},
+                    ]
+                }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 2000,
+                "candidatesTokenCount": 25,
+                "thoughtsTokenCount": 500,
+            },
+        })
+        event2 = json.dumps({
+            "candidates": [{
+                "content": {"parts": [{"text": " Tail without newline."}]},
+                "finishReason": "STOP",
+            }]
+        })
+        # Use \r\n after event1 and NO trailing newline after event2 (EOF flush)
+        stream_bytes = f"data: {event1}\r\n\r\ndata: {event2}".encode("utf-8")
+        self.assertGreater(len(stream_bytes), 524288)
+        chunk_size = 64 * 1024
+        chunks = [stream_bytes[i:i + chunk_size] for i in range(0, len(stream_bytes), chunk_size)]
+
+        class _NoReadlineResponse(_FakeAsyncResponse):
+            async def readline(self):
+                raise AssertionError("readline() must not be called")
+
+        def _handler_big(method, url, **kwargs):
+            return _NoReadlineResponse(status=200, raw_chunks=chunks)
+
+        fake_aio_big = SimpleNamespace(
+            ClientTimeout=lambda total=None: SimpleNamespace(total=total),
+            ClientSession=lambda timeout=None: _FakeClientSession(_handler_big),
+        )
+        meta_big = {}
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+             patch.object(llm_client_gemini, "aiohttp", fake_aio_big):
+            out = asyncio.run(
+                llm_client_gemini.get_llm_response(
+                    prompt="Summarize",
+                    system_prompt="Sys",
+                    model_name="gemini-4-hydrogen",
+                    videos=[{"uri": "https://www.youtube.com/watch?v=9hE5-98ZeCg", "is_youtube": True}],
+                    video_mode=media_utils.VIDEO_MODE_AGENTIC,
+                    max_retries=0,
+                    metadata=meta_big,
+                )
+            )
+        self.assertEqual(out, "Summary after large thoughtSignature. Tail without newline.")
+        self.assertEqual(meta_big["api_calls"][0]["usage"]["thoughts_tokens"], 500)
+
+        # Exceeding MAX_SSE_LINE_BYTES fails cleanly without unbounded buffering
+        oversized = b"data: " + b"x" * 2048 + b"\n"
+
+        def _handler_over(method, url, **kwargs):
+            return _NoReadlineResponse(status=200, raw_chunks=[oversized[:1200], oversized[1200:]])
+
+        fake_aio_over = SimpleNamespace(
+            ClientTimeout=lambda total=None: SimpleNamespace(total=total),
+            ClientSession=lambda timeout=None: _FakeClientSession(_handler_over),
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+             patch.object(llm_client_gemini, "MAX_SSE_LINE_BYTES", 1024), \
+             patch.object(llm_client_gemini, "aiohttp", fake_aio_over):
+            res_over = asyncio.run(
+                llm_client_gemini.get_llm_response(
+                    prompt="Summarize",
+                    system_prompt="Sys",
+                    model_name="gemini-4-hydrogen",
+                    videos=[{"uri": "https://www.youtube.com/watch?v=9hE5-98ZeCg", "is_youtube": True}],
+                    video_mode=media_utils.VIDEO_MODE_AGENTIC,
+                    max_retries=0,
+                )
+            )
+        self.assertIn("safety limit", res_over)
 
 
 class TestDecisionAgentAndSearchAgent(unittest.TestCase):
