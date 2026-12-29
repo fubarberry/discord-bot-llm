@@ -7,8 +7,15 @@ import base64
 import inspect
 import asyncio
 import urllib.parse
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import List, Dict, Optional, Any, Callable, Awaitable, Tuple, Union
+
+from pricing import build_api_call_record, extract_usage_from_gemini_response
+
+_ACTIVE_GEMINI_METADATA: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+    "_ACTIVE_GEMINI_METADATA", default=None
+)
 
 DEFAULT_PRIMARY_RETRIES = 2
 PRIMARY_RETRY_BACKOFFS = (0.5, 1.5)
@@ -455,6 +462,7 @@ async def _execute_gemini_request(
         merged_queries: List[str] = []
         seen_queries = set()
         last_chunk = None
+        latest_usage: Optional[Dict[str, Any]] = None
         received_first_chunk = False
 
         aiter = stream_obj.__aiter__()
@@ -490,6 +498,10 @@ async def _execute_gemini_request(
                 received_first_chunk = True
                 last_chunk = chunk
 
+                chunk_usage = extract_usage_from_gemini_response(chunk)
+                if chunk_usage is not None:
+                    latest_usage = chunk_usage
+
                 piece = _extract_chunk_text(chunk)
                 if piece:
                     collected_text_parts.append(piece)
@@ -519,18 +531,35 @@ async def _execute_gemini_request(
 
         print(f"Successfully received response from Gemini API ({model_name}).")
         result_text = "".join(collected_text_parts).strip()
+        effective_metadata = metadata if metadata is not None else _ACTIVE_GEMINI_METADATA.get()
+        did_search = (
+            (bool(merged_queries or merged_sources) if any_grounding_meta else bool(result_text))
+            if use_google_search
+            else False
+        )
+        if use_google_search and (result_text or any_grounding_meta) and effective_metadata is not None:
+            effective_metadata["grounding_used"] = did_search
+            effective_metadata["grounding_method"] = "google"
+            if merged_queries:
+                effective_metadata["google_search_queries"] = merged_queries
+        if effective_metadata is not None:
+            effective_metadata.setdefault("api_calls", []).append(
+                build_api_call_record(
+                    stage=effective_metadata.get("_current_stage", "response"),
+                    provider="GEMINI",
+                    model=model_name,
+                    usage=latest_usage,
+                    grounding_used=did_search,
+                    grounding_method="google" if did_search else None,
+                    grounding_query_count=len(merged_queries) if did_search else 0,
+                    input_image_count=len(images) if images else 0,
+                )
+            )
         if not result_text:
             return _format_empty_response_error(last_chunk, model_name)
 
-        if use_google_search:
-            did_search = bool(merged_queries or merged_sources) if any_grounding_meta else True
-            if metadata is not None:
-                metadata["grounding_used"] = did_search
-                metadata["grounding_method"] = "google"
-                if merged_queries:
-                    metadata["google_search_queries"] = merged_queries
-            if merged_sources:
-                result_text = _append_google_grounding_citations(result_text, merged_sources)
+        if use_google_search and merged_sources:
+            result_text = _append_google_grounding_citations(result_text, merged_sources)
 
         return result_text
 
@@ -543,6 +572,15 @@ async def _execute_gemini_request(
         response = await send_coro
 
     print(f"Successfully received response from Gemini API ({model_name}).")
+    effective_metadata = metadata if metadata is not None else _ACTIVE_GEMINI_METADATA.get()
+    resp_usage = extract_usage_from_gemini_response(response)
+    has_meta = False
+    sources: List[Dict[str, str]] = []
+    queries: List[str] = []
+    did_search = False
+    if use_google_search:
+        has_meta, sources, queries = _extract_google_grounding_sources(response)
+
     result_text: Optional[str] = None
     if response.text:
         result_text = response.text.strip()
@@ -560,20 +598,63 @@ async def _execute_gemini_request(
                 result_text = extracted_text.strip()
 
         if result_text is None:
+            if use_google_search:
+                did_search = bool(queries or sources) if has_meta else False
+                if has_meta and effective_metadata is not None:
+                    effective_metadata["grounding_used"] = did_search
+                    effective_metadata["grounding_method"] = "google"
+                    if queries:
+                        effective_metadata["google_search_queries"] = queries
+            if effective_metadata is not None:
+                effective_metadata.setdefault("api_calls", []).append(
+                    build_api_call_record(
+                        stage=effective_metadata.get("_current_stage", "response"),
+                        provider="GEMINI",
+                        model=model_name,
+                        usage=resp_usage,
+                        grounding_used=did_search,
+                        grounding_method="google" if did_search else None,
+                        grounding_query_count=len(queries) if did_search else 0,
+                        input_image_count=len(images) if images else 0,
+                    )
+                )
             return _format_empty_response_error(response, model_name)
     else:
+        if effective_metadata is not None:
+            effective_metadata.setdefault("api_calls", []).append(
+                build_api_call_record(
+                    stage=effective_metadata.get("_current_stage", "response"),
+                    provider="GEMINI",
+                    model=model_name,
+                    usage=resp_usage,
+                    input_image_count=len(images) if images else 0,
+                )
+            )
         return "⚠️ **Gemini Error**: No candidate responses received from the model."
 
     if use_google_search:
-        has_meta, sources, queries = _extract_google_grounding_sources(response)
         did_search = bool(queries or sources) if has_meta else True
-        if metadata is not None:
-            metadata["grounding_used"] = did_search
-            metadata["grounding_method"] = "google"
+        if effective_metadata is not None:
+            effective_metadata["grounding_used"] = did_search
+            effective_metadata["grounding_method"] = "google"
             if queries:
-                metadata["google_search_queries"] = queries
+                effective_metadata["google_search_queries"] = queries
         if sources:
             result_text = _append_google_grounding_citations(result_text, sources)
+
+    if effective_metadata is not None:
+        effective_metadata.setdefault("api_calls", []).append(
+            build_api_call_record(
+                stage=effective_metadata.get("_current_stage", "response"),
+                provider="GEMINI",
+                model=model_name,
+                usage=resp_usage,
+                grounding_used=did_search,
+                grounding_method="google" if did_search else None,
+                grounding_query_count=len(queries) if did_search else 0,
+                input_image_count=len(images) if images else 0,
+            )
+        )
 
     return result_text
 
@@ -642,135 +723,143 @@ async def get_llm_response(
         extra_exec_kwargs["use_google_search"] = True
         extra_exec_kwargs["metadata"] = metadata
 
-    if already_fallen_back and active_fallback:
-        target_model = metadata.get("fallback_model") or metadata.get("model") or active_fallback
-        print(f"Subsequent request step: Using fallback model '{target_model}' directly (Timeout: {active_fallback_timeout}s).")
-        try:
-            res = await _execute_gemini_request(
-                client=client,
-                model_name=target_model,
-                prompt=prompt,
-                system_prompt=system_prompt,
-                history=history,
-                images=images,
-                temperature=temperature,
-                timeout=active_fallback_timeout,
-                **extra_exec_kwargs
-            )
-            return res
-        except Exception as fallback_exc:
-            print(f"Gemini fallback model '{target_model}' failed on subsequent step: {fallback_exc}")
-            return _format_gemini_error(fallback_exc, target_model, active_fallback_timeout)
-
-    if metadata is not None:
-        metadata["provider"] = "GEMINI"
-        metadata["model"] = active_model
-        metadata["primary_model"] = active_model
-        metadata["fallback_model"] = active_fallback
-        metadata["fallback_used"] = False
-        metadata["fallback_reason"] = None
-        metadata["primary_retries"] = 0
-        if temperature is not None:
-            metadata["temperature"] = temperature
-
-    active_max_retries = max(0, max_retries) if max_retries is not None else _get_default_primary_retries()
-    start_time = time.monotonic()
-    total_budget = active_timeout if (active_timeout and active_timeout > 0) else None
-    attempt_timeout = active_timeout
-    retries_attempted = 0
-    primary_exc: Optional[Exception] = None
-
-    while True:
-        try:
-            res = await _execute_gemini_request(
-                client=client,
-                model_name=active_model,
-                prompt=prompt,
-                system_prompt=system_prompt,
-                history=history,
-                images=images,
-                temperature=temperature,
-                timeout=attempt_timeout,
-                **extra_exec_kwargs
-            )
-            if metadata is not None:
-                metadata["primary_retries"] = retries_attempted
-            return res
-        except Exception as exc:
-            error_msg = str(exc)
-            print(f"Gemini API Exception ({active_model}): {error_msg}")
-
-            if _is_fast_retryable_error(exc) and retries_attempted < active_max_retries:
-                backoff = PRIMARY_RETRY_BACKOFFS[min(retries_attempted, len(PRIMARY_RETRY_BACKOFFS) - 1)]
-                if total_budget is not None:
-                    elapsed = time.monotonic() - start_time
-                    if elapsed + backoff >= total_budget:
-                        primary_exc = exc
-                        break
-
-                retries_attempted += 1
-                print(f"Transient overload on '{active_model}'; retrying primary ({retries_attempted}/{active_max_retries}) in {backoff}s...")
-                await asyncio.sleep(backoff)
-                if total_budget is not None:
-                    remaining_budget = total_budget - (time.monotonic() - start_time)
-                    attempt_timeout = max(1.0, remaining_budget)
-                continue
-
-            primary_exc = exc
-            break
-
-    assert primary_exc is not None
-    can_fallback = (
-        bool(active_fallback)
-        and active_fallback.strip().lower() != active_model.strip().lower()
-        and _is_transient_or_overload_error(primary_exc)
-    )
-
-    if can_fallback:
-        short_reason = _classify_fallback_reason(primary_exc, timeout=active_timeout, retries=retries_attempted)
-        print(f"Primary model '{active_model}' failed ({short_reason}). Attempting fallback to '{active_fallback}' (Timeout: {active_fallback_timeout}s)...")
-
-        if status_callback:
+    meta_token = _ACTIVE_GEMINI_METADATA.set(metadata)
+    try:
+        if already_fallen_back and active_fallback:
+            target_model = metadata.get("fallback_model") or metadata.get("model") or active_fallback
+            print(f"Subsequent request step: Using fallback model '{target_model}' directly (Timeout: {active_fallback_timeout}s).")
             try:
-                await status_callback(f"⚠️ Primary model `{active_model}` failed ({short_reason}). Switching to fallback model `{active_fallback}`...")
-            except Exception as cb_err:
-                print(f"Error calling status_callback: {cb_err}")
+                res = await _execute_gemini_request(
+                    client=client,
+                    model_name=target_model,
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    history=history,
+                    images=images,
+                    temperature=temperature,
+                    timeout=active_fallback_timeout,
+                    **extra_exec_kwargs
+                )
+                return res
+            except Exception as fallback_exc:
+                print(f"Gemini fallback model '{target_model}' failed on subsequent step: {fallback_exc}")
+                return _format_gemini_error(fallback_exc, target_model, active_fallback_timeout)
 
-        try:
-            fallback_res = await _execute_gemini_request(
-                client=client,
-                model_name=active_fallback,
-                prompt=prompt,
-                system_prompt=system_prompt,
-                history=history,
-                images=images,
-                temperature=temperature,
-                timeout=active_fallback_timeout,
-                **extra_exec_kwargs
-            )
+        if metadata is not None:
+            metadata["provider"] = "GEMINI"
+            metadata["model"] = active_model
+            metadata["primary_model"] = active_model
+            metadata["fallback_model"] = active_fallback
+            metadata["fallback_used"] = False
+            metadata["fallback_reason"] = None
+            metadata["primary_retries"] = 0
+            if temperature is not None:
+                metadata["temperature"] = temperature
 
-            if metadata is not None:
-                metadata["model"] = active_fallback
-                metadata["fallback_used"] = True
-                metadata["fallback_model"] = active_fallback
-                metadata["fallback_reason"] = short_reason
-                metadata["primary_retries"] = retries_attempted
+        active_max_retries = max(0, max_retries) if max_retries is not None else _get_default_primary_retries()
+        start_time = time.monotonic()
+        total_budget = active_timeout if (active_timeout and active_timeout > 0) else None
+        attempt_timeout = active_timeout
+        retries_attempted = 0
+        primary_exc: Optional[Exception] = None
 
-            print(f"Successfully received response from fallback Gemini model '{active_fallback}'.")
-            return fallback_res
+        while True:
+            try:
+                res = await _execute_gemini_request(
+                    client=client,
+                    model_name=active_model,
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    history=history,
+                    images=images,
+                    temperature=temperature,
+                    timeout=attempt_timeout,
+                    **extra_exec_kwargs
+                )
+                if metadata is not None:
+                    metadata["primary_retries"] = retries_attempted
+                return res
+            except Exception as exc:
+                error_msg = str(exc)
+                print(f"Gemini API Exception ({active_model}): {error_msg}")
 
-        except Exception as fallback_exc:
-            print(f"Gemini fallback model '{active_fallback}' also failed: {fallback_exc}")
-            return _format_fallback_failure(
-                primary_model=active_model,
-                primary_err=primary_exc,
-                fallback_model=active_fallback,
-                fallback_err=fallback_exc,
-                timeout=active_timeout,
-                fallback_timeout=active_fallback_timeout
-            )
+                if _is_fast_retryable_error(exc) and retries_attempted < active_max_retries:
+                    backoff = PRIMARY_RETRY_BACKOFFS[min(retries_attempted, len(PRIMARY_RETRY_BACKOFFS) - 1)]
+                    if total_budget is not None:
+                        elapsed = time.monotonic() - start_time
+                        if elapsed + backoff >= total_budget:
+                            primary_exc = exc
+                            break
 
-    return _format_gemini_error(primary_exc, active_model, active_timeout)
+                    retries_attempted += 1
+                    print(f"Transient overload on '{active_model}'; retrying primary ({retries_attempted}/{active_max_retries}) in {backoff}s...")
+                    await asyncio.sleep(backoff)
+                    if total_budget is not None:
+                        remaining_budget = total_budget - (time.monotonic() - start_time)
+                        attempt_timeout = max(1.0, remaining_budget)
+                    continue
+
+                primary_exc = exc
+                break
+
+        assert primary_exc is not None
+        can_fallback = (
+            bool(active_fallback)
+            and active_fallback.strip().lower() != active_model.strip().lower()
+            and _is_transient_or_overload_error(primary_exc)
+        )
+
+        if can_fallback:
+            short_reason = _classify_fallback_reason(primary_exc, timeout=active_timeout, retries=retries_attempted)
+            print(f"Primary model '{active_model}' failed ({short_reason}). Attempting fallback to '{active_fallback}' (Timeout: {active_fallback_timeout}s)...")
+
+            if status_callback:
+                try:
+                    await status_callback(f"⚠️ Primary model `{active_model}` failed ({short_reason}). Switching to fallback model `{active_fallback}`...")
+                except Exception as cb_err:
+                    print(f"Error calling status_callback: {cb_err}")
+
+            pre_fb_len = len(metadata.get("api_calls", [])) if metadata is not None else 0
+            try:
+                fallback_res = await _execute_gemini_request(
+                    client=client,
+                    model_name=active_fallback,
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    history=history,
+                    images=images,
+                    temperature=temperature,
+                    timeout=active_fallback_timeout,
+                    **extra_exec_kwargs
+                )
+
+                if metadata is not None:
+                    metadata["model"] = active_fallback
+                    metadata["fallback_used"] = True
+                    metadata["fallback_model"] = active_fallback
+                    metadata["fallback_reason"] = short_reason
+                    metadata["primary_retries"] = retries_attempted
+                    api_calls = metadata.get("api_calls")
+                    if isinstance(api_calls, list) and len(api_calls) > pre_fb_len:
+                        api_calls[-1]["fallback_used"] = True
+
+                print(f"Successfully received response from fallback Gemini model '{active_fallback}'.")
+                return fallback_res
+
+            except Exception as fallback_exc:
+                print(f"Gemini fallback model '{active_fallback}' also failed: {fallback_exc}")
+                return _format_fallback_failure(
+                    primary_model=active_model,
+                    primary_err=primary_exc,
+                    fallback_model=active_fallback,
+                    fallback_err=fallback_exc,
+                    timeout=active_timeout,
+                    fallback_timeout=active_fallback_timeout
+                )
+
+        return _format_gemini_error(primary_exc, active_model, active_timeout)
+    finally:
+        _ACTIVE_GEMINI_METADATA.reset(meta_token)
 
 
 async def get_gemini_decisions_response(
@@ -862,6 +951,8 @@ class ImageGenerationResult:
     thinking_level: str = DEFAULT_IMAGE_THINKING_LEVEL
     transparent_background: bool = False
     error: Optional[str] = None
+    usage: Optional[Dict[str, Any]] = None
+    input_image_count: int = 0
 
     @property
     def success(self) -> bool:
@@ -1162,6 +1253,7 @@ async def generate_gemini_image(
                             error=f"⚠️ **Gemini Image Error**: Unexpected response type: {type(data).__name__}",
                         )
 
+                    img_usage = extract_usage_from_gemini_response(data)
                     out_bytes, out_mime, out_text, finish_reason = _extract_image_from_generate_content_response(data)
                     if not out_bytes:
                         detail = out_text or (f"Finish reason: {finish_reason}" if finish_reason else "No image returned by the model.")
@@ -1173,6 +1265,8 @@ async def generate_gemini_image(
                             thinking_level=active_thinking,
                             transparent_background=bool(transparent_background),
                             error=f"⚠️ **Image Generation Failed**: {detail}",
+                            usage=img_usage,
+                            input_image_count=len(normalized_images),
                         )
 
                     print(f"Successfully generated image from Gemini API ({clean_model}, {len(out_bytes)} bytes, {out_mime}).")
@@ -1185,6 +1279,8 @@ async def generate_gemini_image(
                         thinking_level=active_thinking,
                         transparent_background=bool(transparent_background),
                         error=None,
+                        usage=img_usage,
+                        input_image_count=len(normalized_images),
                     )
     except (asyncio.TimeoutError, TimeoutError) as exc:
         print(f"Gemini Image API Timeout ({clean_model}): {exc}")

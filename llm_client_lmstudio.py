@@ -6,6 +6,8 @@ import re
 import base64
 from typing import List, Dict, Optional, Any
 
+from pricing import build_api_call_record, extract_usage_from_openai_response
+
 
 async def get_llm_response(
     prompt: str,
@@ -14,7 +16,8 @@ async def get_llm_response(
     history: Optional[List[Dict[str, str]]] = None,
     model_name: Optional[str] = None,
     images: Optional[List[Dict[str, Any]]] = None,
-    temperature: Optional[float] = None
+    temperature: Optional[float] = None,
+    metadata: Optional[Dict[str, Any]] = None
 ) -> Optional[str]:
     """
     Sends a prompt to the LM Studio local server and gets a response.
@@ -27,6 +30,7 @@ async def get_llm_response(
         model_name (str): The model name for LM Studio (defaults to 'local-model').
         images (Optional[List[Dict[str, Any]]]): Optional list of image dicts with 'data' (bytes) and 'mime_type' (str).
         temperature (Optional[float]): Model temperature (defaults to 0.7).
+        metadata (Optional[Dict[str, Any]]): Optional dictionary to record token usage metadata.
 
     Returns:
         Optional[str]: Text response or detailed error message.
@@ -89,6 +93,18 @@ async def get_llm_response(
                     if choices and 'message' in choices[0] and 'content' in choices[0]['message']:
                         content = choices[0]['message']['content']
                         print("Successfully received response from LM Studio.")
+
+                        if metadata is not None:
+                            lms_usage = extract_usage_from_openai_response(data)
+                            metadata.setdefault("api_calls", []).append(
+                                build_api_call_record(
+                                    stage=metadata.get("_current_stage", "response"),
+                                    provider="LMSTUDIO",
+                                    model=payload["model"],
+                                    usage=lms_usage,
+                                    input_image_count=len(images) if images else 0,
+                                )
+                            )
 
                         final_content = content
                         if not thinking_enabled:

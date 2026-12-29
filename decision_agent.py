@@ -2,7 +2,7 @@
 import os
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from llm_client_gemini import (
@@ -11,6 +11,7 @@ from llm_client_gemini import (
     is_gemini_decisions_api_model,
 )
 from llm_client_lmstudio import get_llm_response as get_lmstudio_response
+from pricing import build_api_call_record, extract_usage_from_decisions_response
 
 DEFAULT_DECISION_MODEL = "gemini-decision-1"
 
@@ -29,6 +30,7 @@ class RoutingDecision:
     decision_fallback_used: bool = False
     decision_fallback_reason: Optional[str] = None
     raw_response: Optional[str] = None
+    usage_records: List[Dict[str, Any]] = field(default_factory=list)
 
 
 _TRANSPARENCY_REQUEST_RE = re.compile(
@@ -687,7 +689,7 @@ async def decide_message_routing(
 
     # 1. Try Gemini decision model (even when main provider is LMSTUDIO)
     if can_try_gemini:
-        decision_meta: Dict[str, Any] = {}
+        decision_meta: Dict[str, Any] = {"_current_stage": "decision"}
         tried_gemini_models.add(target_decision_model.strip().lower())
         last_exc: Optional[Exception] = None
         raw_resp: Optional[str] = None
@@ -721,6 +723,16 @@ async def decide_message_routing(
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = target_decision_model
                 decision.decision_fallback_used = False
+                dec_usage = extract_usage_from_decisions_response(api_resp)
+                decision.usage_records = [
+                    build_api_call_record(
+                        stage="decision",
+                        provider="GEMINI",
+                        model=target_decision_model,
+                        usage=dec_usage,
+                        fallback_used=False,
+                    )
+                ]
                 return _apply_transparency_fallback(decision)
             elif isinstance(api_resp, str):
                 raw_resp = api_resp
@@ -757,6 +769,22 @@ async def decide_message_routing(
                 decision.decision_fallback_used = bool(decision_meta.get("fallback_used", False))
                 if decision.decision_fallback_used:
                     decision.decision_fallback_reason = decision_meta.get("fallback_reason") or "transient error"
+                calls = [
+                    dict(c, stage="decision")
+                    for c in decision_meta.get("api_calls", [])
+                    if isinstance(c, dict)
+                ]
+                if not calls:
+                    calls = [
+                        build_api_call_record(
+                            stage="decision",
+                            provider="GEMINI",
+                            model=decision.decision_model_used,
+                            usage=None,
+                            fallback_used=decision.decision_fallback_used,
+                        )
+                    ]
+                decision.usage_records = calls
                 return _apply_transparency_fallback(decision)
 
         failure_reason = _extract_decision_error_reason(raw_resp, decision_meta, last_exc)
@@ -771,7 +799,7 @@ async def decide_message_routing(
             and target_fallback_model.strip().lower() not in tried_gemini_models
         ):
             tried_gemini_models.add(target_fallback_model.strip().lower())
-            fb_meta: Dict[str, Any] = {}
+            fb_meta: Dict[str, Any] = {"_current_stage": "decision"}
             try:
                 fb_resp = await gemini_fn(
                     prompt=decision_input,
@@ -802,21 +830,46 @@ async def decide_message_routing(
                 decision.decision_model_used = target_fallback_model
                 decision.decision_fallback_used = True
                 decision.decision_fallback_reason = failure_reason
+                prior_calls = [
+                    dict(c, stage="decision")
+                    for c in decision_meta.get("api_calls", [])
+                    if isinstance(c, dict)
+                ]
+                fb_calls = [
+                    dict(c, stage="decision", fallback_used=True)
+                    for c in fb_meta.get("api_calls", [])
+                    if isinstance(c, dict)
+                ]
+                if not fb_calls:
+                    fb_calls = [
+                        build_api_call_record(
+                            stage="decision",
+                            provider="GEMINI",
+                            model=target_fallback_model,
+                            usage=None,
+                            fallback_used=True,
+                        )
+                    ]
+                decision.usage_records = prior_calls + fb_calls
                 return _apply_transparency_fallback(decision)
 
     # 2. Fall back to active provider if Gemini was unavailable or failed
     provider_upper = (active_provider or "").upper()
     if provider_upper == "LMSTUDIO":
+        lms_meta: Dict[str, Any] = {"_current_stage": "decision"}
+        lms_kwargs: Dict[str, Any] = {
+            "prompt": decision_input,
+            "system_prompt": decision_system,
+            "thinking_enabled": False,
+            "history": [],
+            "model_name": active_model,
+            "images": None,
+            "temperature": 0.0,
+        }
+        if query_lmstudio_fn is None:
+            lms_kwargs["metadata"] = lms_meta
         try:
-            lms_resp = await lmstudio_fn(
-                prompt=decision_input,
-                system_prompt=decision_system,
-                thinking_enabled=False,
-                history=[],
-                model_name=active_model,
-                images=None,
-                temperature=0.0
-            )
+            lms_resp = await lmstudio_fn(**lms_kwargs)
         except Exception as e:
             print(f"Decision fallback to LM Studio raised exception: {e}")
             lms_resp = None
@@ -832,11 +885,27 @@ async def decide_message_routing(
             decision.decision_model_used = active_model or "local-model"
             decision.decision_fallback_used = True
             decision.decision_fallback_reason = failure_reason
+            lms_calls = [
+                dict(c, stage="decision", fallback_used=True)
+                for c in lms_meta.get("api_calls", [])
+                if isinstance(c, dict)
+            ]
+            if not lms_calls:
+                lms_calls = [
+                    build_api_call_record(
+                        stage="decision",
+                        provider="LMSTUDIO",
+                        model=decision.decision_model_used,
+                        usage=None,
+                        fallback_used=True,
+                    )
+                ]
+            decision.usage_records = lms_calls
             return _apply_transparency_fallback(decision)
 
     elif provider_upper == "GEMINI" and active_model and (query_gemini_fn is not None or has_gemini_key):
         if active_model.strip().lower() not in tried_gemini_models:
-            active_meta: Dict[str, Any] = {}
+            active_meta: Dict[str, Any] = {"_current_stage": "decision"}
             try:
                 act_resp = await gemini_fn(
                     prompt=decision_input,
@@ -867,6 +936,22 @@ async def decide_message_routing(
                 decision.decision_model_used = active_model
                 decision.decision_fallback_used = True
                 decision.decision_fallback_reason = failure_reason
+                act_calls = [
+                    dict(c, stage="decision", fallback_used=True)
+                    for c in active_meta.get("api_calls", [])
+                    if isinstance(c, dict)
+                ]
+                if not act_calls:
+                    act_calls = [
+                        build_api_call_record(
+                            stage="decision",
+                            provider="GEMINI",
+                            model=active_model,
+                            usage=None,
+                            fallback_used=True,
+                        )
+                    ]
+                decision.usage_records = act_calls
                 return _apply_transparency_fallback(decision)
 
     print("Warning: All decision routing attempts failed; returning None for safe default behavior.")

@@ -10,6 +10,7 @@ This Discord bot allows you to chat with an AI, powered by either a local model 
 - **Decision Routing Model (`gemini-decision-1`)**: Uses a dedicated Gemini decision model (`gemini-decision-1` by default) to inspect incoming text and lightweight attachment/embed/URL metadata before processing, gating whether web search and/or image extraction/processing are needed (with automatic fallback to `gemini_fallback_model` or the active provider).
 - **Configurable Web Grounding Modes**: Choose between **Google Built-in Grounding** (native Gemini Google Search tool, gated by the decision model and automatically falling back to Bot Web Search when on LM Studio), **Bot Web Search** (autonomous DuckDuckGo search + Jina Reader page fetching and summarization), or **Off** (no web access).
 - **Slash Commands**: Modern and user-friendly `/` commands with autocomplete.
+- **Zero-Overhead API Cost Tracking (`/cost`)**: Reads token and grounding usage metadata already returned by the Gemini / LM Studio APIs (zero extra API calls or latency) and calculates itemized USD costs locally via an in-code Paid Tier pricing table (input text/image/cached tokens, output response & thinking tokens, image generation, decision routing, and grounding/web search).
 - **Dynamic Personalities**: Use `/setprompt` to switch the bot's system prompt instantly from a predefined list or with a custom one.
 - **Random Prompt Mode**: Use `/random` to have the bot pick a different personality for each reply.
 - **Thinking Mode**: Use `/think` to see the bot's thought process (LM Studio only).
@@ -143,6 +144,7 @@ Interact with the bot in your Discord server using these slash commands:
 -   `/listprompts`: Lists all the available preset personalities (system prompts) from the `prompts.json` file.
 -   `/reloadprompts`: Hot-reloads all system prompts and profile pictures from `prompts.json` without needing to restart the bot.
 -   `/info`: Shows details about the last response generated (LLM provider, model, temperature, grounding status, whether grounding was used, system prompt, random mode, and image processing).
+-   `/cost`: Shows the estimated API cost breakdown for the last generated response (decision model, input text/image/cached tokens, output response & thinking tokens, image generation, and grounding/web search) with zero extra API calls or latency.
 -   `/temp <0.0 - 2.0>`: Sets the model temperature (Admin only). Default is `0.7`.
 -   `/setprompt <name>`: Changes the bot's personality. Start typing a name, and it will autocomplete with available presets. You can also type your own custom prompt directly.
 -   `/provider <LM Studio|Gemini>`: Switches the active LLM provider (Admin only). Also available as `/source`.

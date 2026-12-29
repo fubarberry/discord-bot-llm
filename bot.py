@@ -28,6 +28,7 @@ from llm_client_gemini import (
     normalize_image_thinking_level,
 )
 from search_agent import consolidate_source_citations
+from pricing import build_api_call_record, format_usd, summarize_request_cost
 from datetime import datetime, timezone
 import io
 import json
@@ -1791,6 +1792,24 @@ class LLMBot(commands.Bot):
             # Record quota usage ONLY after generation and delivery succeed
             self.record_user_image_generation(user_id)
 
+            api_calls = [
+                dict(c)
+                for c in (getattr(routing_decision, "usage_records", None) or [])
+                if isinstance(c, dict)
+            ]
+            api_calls.append(
+                build_api_call_record(
+                    stage="image_generation",
+                    provider="GEMINI",
+                    model=result.model_used or self.gemini_image_model,
+                    usage=getattr(result, "usage", None),
+                    image_generated=True,
+                    image_size=result.image_size,
+                    input_image_count=len(resolved_input_images),
+                )
+            )
+            cost_summary = summarize_request_cost(api_calls)
+
             self.last_response_info = {
                 "provider": "GEMINI",
                 "model": result.model_used or self.gemini_image_model,
@@ -1810,6 +1829,7 @@ class LLMBot(commands.Bot):
                 "image_generation_thinking_level": result.thinking_level,
                 "image_generation_transparent": wants_transparent,
                 "fallback_used": False,
+                "decision_used": routing_decision is not None,
                 "decision_model": routing_decision.decision_model_used if routing_decision else self.gemini_decision_model,
                 "decision_provider": routing_decision.decision_provider if routing_decision else None,
                 "decision_fallback_used": routing_decision.decision_fallback_used if routing_decision else False,
@@ -1817,6 +1837,8 @@ class LLMBot(commands.Bot):
                 "decision_web_search": routing_decision.needs_web_search if routing_decision else False,
                 "decision_image_processing": routing_decision.needs_image_processing if routing_decision else has_input_images,
                 "decision_image_generation": True,
+                "api_calls": api_calls,
+                "cost_summary": cost_summary,
             }
 
             return True, None
@@ -2342,7 +2364,17 @@ class LLMBot(commands.Bot):
                 )
 
                 if llm_response:
-                    # Record details for /info command regarding this last response generated
+                    api_calls = [
+                        dict(c)
+                        for c in (resp_metadata.get("api_calls") or [])
+                        if isinstance(c, dict)
+                    ]
+                    dec_records = getattr(routing_decision, "usage_records", None) if routing_decision is not None else None
+                    if dec_records and not any(c.get("stage") == "decision" for c in api_calls):
+                        api_calls = [dict(c) for c in dec_records if isinstance(c, dict)] + api_calls
+                    cost_summary = summarize_request_cost(api_calls)
+
+                    # Record details for /info and /cost commands regarding this last response generated
                     self.last_response_info = {
                         "provider": resp_metadata.get("provider", self.llm_provider),
                         "model": resp_metadata.get("model", self.gemini_model if self.llm_provider == "GEMINI" else "local-model"),
@@ -2360,12 +2392,18 @@ class LLMBot(commands.Bot):
                         "fallback_reason": resp_metadata.get("fallback_reason"),
                         "primary_retries": resp_metadata.get("primary_retries", 0),
                         "primary_model": resp_metadata.get("primary_model"),
+                        "decision_used": routing_decision is not None,
                         "decision_model": resp_metadata.get("decision_model") or (routing_decision.decision_model_used if routing_decision else self.gemini_decision_model),
                         "decision_provider": resp_metadata.get("decision_provider") or (routing_decision.decision_provider if routing_decision else None),
                         "decision_fallback_used": resp_metadata.get("decision_fallback_used", routing_decision.decision_fallback_used if routing_decision else False),
                         "decision_fallback_reason": resp_metadata.get("decision_fallback_reason") or (routing_decision.decision_fallback_reason if routing_decision else None),
                         "decision_web_search": resp_metadata.get("decision_web_search", routing_decision.needs_web_search if routing_decision else None),
                         "decision_image_processing": resp_metadata.get("decision_image_processing", routing_decision.needs_image_processing if routing_decision else None),
+                        "google_search_queries": resp_metadata.get("google_search_queries"),
+                        "web_search_queries": resp_metadata.get("web_search_queries"),
+                        "web_search_pages_read": resp_metadata.get("web_search_pages_read", 0),
+                        "api_calls": api_calls,
+                        "cost_summary": cost_summary,
                     }
 
                     # If this is an error reported from the LLM provider, show it directly without saving to history
@@ -2616,6 +2654,194 @@ async def info_command(interaction: discord.Interaction):
         prompt_display = sys_prompt if len(sys_prompt) <= 1000 else sys_prompt[:997] + "..."
         embed.add_field(name=f"📝 System Prompt ({prompt_name})", value=f"```{prompt_display}```", inline=False)
 
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+def build_cost_embed(info: Optional[Dict[str, Any]]) -> discord.Embed:
+    """Builds a Discord Embed displaying the zero-overhead itemized API cost breakdown for a response."""
+    embed = discord.Embed(
+        title="💰 Last Request API Cost",
+        color=discord.Color.gold()
+    )
+    embed.set_footer(
+        text="Calculated locally from API usage metadata (0 extra calls/latency) • Paid Tier standard rates"
+    )
+
+    if not info:
+        embed.description = "*(No responses have been generated yet since the bot started.)*"
+        return embed
+
+    summary = info.get("cost_summary")
+    api_calls = info.get("api_calls") or []
+    if not summary and not api_calls:
+        embed.description = "*(No token usage metadata was recorded for the last response.)*"
+        return embed
+
+    if not summary:
+        summary = summarize_request_cost(api_calls)
+
+    is_img_gen = bool(info.get("image_generation_used") or summary["image_generation"]["used"])
+    if is_img_gen:
+        req_kind = "Image Edit" if info.get("image_generation_mode") == "edit" else "Image Generation"
+    else:
+        req_kind = "Chat Response"
+
+    model_val = info.get("model", "N/A")
+    model_str = f"`{model_val}`"
+    if info.get("fallback_used"):
+        model_str += " *(fallback)*"
+
+    total_str = format_usd(summary["total_cost"])
+    if summary.get("has_estimates"):
+        total_str += " *(est.)*"
+    if summary.get("is_local_only"):
+        total_str += " (local)"
+
+    desc_lines = [
+        f"**Estimated Total: {total_str}**",
+        f"Request: **{req_kind}** • Model: {model_str}",
+        f"Total Tokens: `{summary['total_tokens']:,}`",
+    ]
+    if summary.get("unknown_models"):
+        unknown_list = ", ".join(f"`{m}`" for m in summary["unknown_models"])
+        desc_lines.append(f"⚠️ Unknown pricing rate for {unknown_list} — total is partial.")
+    elif not summary.get("has_usage_data") and not summary.get("is_local_only"):
+        desc_lines.append("ℹ️ Provider did not return token counts for this request.")
+    embed.description = "\n".join(desc_lines)
+
+    # 1. Decision Model
+    dec = summary["decision"]
+    if dec["call_count"] > 0:
+        dec_models_str = ", ".join(f"`{m}`" for m in dec["models"]) or "`unknown`"
+        if dec.get("fallback_used") or info.get("decision_fallback_used"):
+            dec_models_str += " *(fallback)*"
+        if dec.get("has_unknown_rate"):
+            dec_cost_str = "Unknown rate"
+        elif dec.get("provider") and dec["provider"] != "GEMINI":
+            dec_cost_str = "$0.00 (local)"
+        else:
+            dec_cost_str = format_usd(dec["cost"])
+        tok_bits = [f"{dec['input_tokens']:,} in"]
+        if dec["output_tokens"] > 0 or dec["thoughts_tokens"] > 0:
+            tok_bits.append(f"{dec['output_tokens']:,} out")
+        if dec["thoughts_tokens"] > 0:
+            tok_bits.append(f"{dec['thoughts_tokens']:,} thinking")
+        dec_value = f"{dec_models_str}\nTokens: {', '.join(tok_bits)} — **{dec_cost_str}**"
+    else:
+        not_used_note = " *(`/imagine`)*" if (is_img_gen and info.get("decision_used") is False) else ""
+        dec_value = f"Not used{not_used_note} — **$0.00**"
+    embed.add_field(name="🧭 Decision Model", value=dec_value[:1024], inline=False)
+
+    # 2. Input (Prompt & Images)
+    inp = summary["input"]
+    inp_lines: List[str] = []
+    if inp["input_image_count"] > 0 and not inp["has_modality_split"] and inp["text_tokens"] > 0:
+        img_label = "image" if inp["input_image_count"] == 1 else "images"
+        inp_lines.append(
+            f"Text + {inp['input_image_count']} {img_label} (combined): `{inp['text_tokens']:,}` tok — {format_usd(inp['text_cost'])}"
+        )
+    else:
+        if inp["text_tokens"] > 0 or inp["total_tokens"] == 0:
+            inp_lines.append(f"Text Input: `{inp['text_tokens']:,}` tok — {format_usd(inp['text_cost'])}")
+        if inp["image_tokens"] > 0:
+            img_cnt_note = f" ({inp['input_image_count']} img)" if inp["input_image_count"] > 0 else ""
+            inp_lines.append(f"Image Input{img_cnt_note}: `{inp['image_tokens']:,}` tok — {format_usd(inp['image_cost'])}")
+    if inp["other_media_tokens"] > 0:
+        inp_lines.append(f"Audio/Video Input: `{inp['other_media_tokens']:,}` tok — {format_usd(inp['other_media_cost'])}")
+    if inp["cached_tokens"] > 0:
+        inp_lines.append(f"Cached Input: `{inp['cached_tokens']:,}` tok — {format_usd(inp['cached_cost'])}")
+    if inp["tool_use_tokens"] > 0:
+        inp_lines.append(f"Tool-use Prompt: `{inp['tool_use_tokens']:,}` tok — {format_usd(inp['tool_use_cost'])}")
+    inp_subtotal_str = format_usd(inp["total_cost"])
+    if len(inp_lines) > 1:
+        inp_lines.append(f"Subtotal: **{inp_subtotal_str}**")
+    else:
+        inp_lines[0] = inp_lines[0].replace(f"— {inp_subtotal_str}", f"— **{inp_subtotal_str}**")
+    embed.add_field(name="📥 Input (Prompt & Images)", value="\n".join(inp_lines)[:1024], inline=False)
+
+    # 3. Output Response
+    out = summary["output"]
+    out_lines = [f"Text Output: `{out['text_tokens']:,}` tok — {format_usd(out['text_cost'])}"]
+    if out["thoughts_tokens"] > 0:
+        out_lines.append(f"Thinking Output: `{out['thoughts_tokens']:,}` tok — {format_usd(out['thoughts_cost'])}")
+    out_subtotal_str = format_usd(out["total_cost"])
+    if len(out_lines) > 1:
+        out_lines.append(f"Subtotal: **{out_subtotal_str}**")
+    else:
+        out_lines[0] = out_lines[0].replace(f"— {out_subtotal_str}", f"— **{out_subtotal_str}**")
+    embed.add_field(name="📤 Output Response", value="\n".join(out_lines)[:1024], inline=False)
+
+    # 4. Image Generation
+    img_gen = summary["image_generation"]
+    if img_gen["used"]:
+        ig_model = ", ".join(f"`{m}`" for m in img_gen["models"]) or f"`{model_val}`"
+        ig_meta = [img_gen["image_size"] or info.get("image_generation_size") or "1K"]
+        if info.get("image_generation_thinking_level"):
+            ig_meta.append(f"{info['image_generation_thinking_level']} thinking")
+        if info.get("image_generation_transparent"):
+            ig_meta.append("transparent PNG")
+        est_suffix = " *(est.)*" if img_gen["is_estimated"] else ""
+        ig_lines = [
+            f"{ig_model} ({', '.join(ig_meta)})",
+            f"Generated Image Output: `{img_gen['output_image_tokens']:,}` tok{est_suffix} — {format_usd(img_gen['output_image_cost'])}",
+            f"Total Image-Gen Call (incl. input/text/thinking): **{format_usd(img_gen['full_call_cost'])}**",
+        ]
+        ig_value = "\n".join(ig_lines)
+    else:
+        ig_value = "Not used — **$0.00**"
+    embed.add_field(name="🎨 Image Generation", value=ig_value[:1024], inline=False)
+
+    # 5. Grounding & Web Search
+    gnd = summary["grounding"]
+    if gnd["google_used"]:
+        if gnd["google_billing_mode"] == "per_query":
+            units = gnd["google_units"]
+            q_word = "query" if units == 1 else "queries"
+            rate_each = gnd["google_rate_per_1k"] / 1000.0
+            gnd_value = (
+                f"Google Search Grounding: `{units}` {q_word} × `{format_usd(rate_each)}` — **{format_usd(gnd['google_cost'])}**\n"
+                f"-# Note: 5,000 free queries/mo shared on Gemini 3+ Paid Tier"
+            )
+        elif gnd["google_billing_mode"] == "per_prompt":
+            rate_each = gnd["google_rate_per_1k"] / 1000.0
+            gnd_value = (
+                f"Google Search Grounding: `1` grounded prompt × `{format_usd(rate_each)}` — **{format_usd(gnd['google_cost'])}**\n"
+                f"-# Note: 1,500 RPD free allowance on Gemini 2.5/2.0"
+            )
+        else:
+            gnd_value = f"Google Search Grounding: Used — **{format_usd(gnd['google_cost'])}**"
+    elif gnd["search_agent_calls"] > 0 or (
+        info.get("grounding_used") and info.get("grounding_resolved_mode") == GROUNDING_MODE_WEBSEARCH
+    ):
+        sa = summary["search_agent"]
+        ws_queries = info.get("web_search_queries") or []
+        pages_read = info.get("web_search_pages_read") or 0
+        ws_meta_bits: List[str] = []
+        if ws_queries:
+            ws_meta_bits.append(f"{len(ws_queries)} search{'es' if len(ws_queries) != 1 else ''}")
+        if pages_read:
+            ws_meta_bits.append(f"{pages_read} page{'s' if pages_read != 1 else ''} read")
+        ws_meta_str = f" ({', '.join(ws_meta_bits)})" if ws_meta_bits else ""
+        lines = [f"DuckDuckGo + Jina Search API{ws_meta_str}: **$0.00**"]
+        if sa["call_count"] > 0:
+            c_word = "call" if sa["call_count"] == 1 else "calls"
+            lines.append(
+                f"Search Agent LLM Steps ({sa['call_count']} {c_word}): "
+                f"`{sa['input_tokens']:,}` in / `{sa['output_tokens']:,}` out — **{format_usd(sa['cost'])}**"
+            )
+        lines.append("-# Retrieved page context tokens in final answer are included in Input above")
+        gnd_value = "\n".join(lines)
+    else:
+        gnd_value = "Not used — **$0.00**"
+    embed.add_field(name="🌍 Grounding & Web Search", value=gnd_value[:1024], inline=False)
+
+    return embed
+
+
+@app_commands.command(name="cost", description="Shows the estimated API cost breakdown for the last generated response.")
+async def cost_command(interaction: discord.Interaction):
+    bot = interaction.client
+    embed = build_cost_embed(getattr(bot, "last_response_info", None))
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @app_commands.command(name="random", description="Toggle random system prompts for each reply.")
@@ -3128,6 +3354,7 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="/temp [0.0 - 2.0]", value="Sets the model temperature between 0.0 and 2.0 (Admin only). Default is 0.7.", inline=False)
     embed.add_field(name="/setprompt [name|custom]", value="Sets the bot's system prompt. This disables random mode.", inline=False)
     embed.add_field(name="/info", value="Displays details about the last response generated and active configuration.", inline=False)
+    embed.add_field(name="/cost", value="Shows the estimated API cost breakdown for the last generated response.", inline=False)
     embed.add_field(name="/random [True|False]", value="Toggles using a random prompt for each reply.", inline=False)
     embed.add_field(name="/think [True|False]", value="Toggles whether the bot shows its thought process (LM Studio only).", inline=False)
     embed.add_field(name="/grounding [mode]", value="Sets web grounding mode: Google Built-in, Bot Web Search (DuckDuckGo + Jina), or Off.", inline=False)
@@ -3165,6 +3392,7 @@ async def setup(bot: commands.Bot):
     bot.tree.add_command(temp_command)
     bot.tree.add_command(setprompt)
     bot.tree.add_command(info_command)
+    bot.tree.add_command(cost_command)
     bot.tree.add_command(list_prompts)
     bot.tree.add_command(reload_prompts_command)
     bot.tree.add_command(help_command)

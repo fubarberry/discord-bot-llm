@@ -182,10 +182,10 @@ async def query_llm(
         )
     elif active_provider == "LMSTUDIO":
         print(f"Using LM Studio as the LLM provider (Model: {active_model or 'local-model'}, Temp: {active_temperature}).")
-        return await get_lmstudio_response(prompt, system_prompt, thinking_enabled, history, model_name=active_model, images=images, temperature=active_temperature)
+        return await get_lmstudio_response(prompt, system_prompt, thinking_enabled, history, model_name=active_model, images=images, temperature=active_temperature, metadata=metadata)
     else:
         print(f"Error: Unknown LLM_PROVIDER '{active_provider}'. Defaulting to LMSTUDIO.")
-        return await get_lmstudio_response(prompt, system_prompt, thinking_enabled, history, model_name=active_model, images=images, temperature=active_temperature)
+        return await get_lmstudio_response(prompt, system_prompt, thinking_enabled, history, model_name=active_model, images=images, temperature=active_temperature, metadata=metadata)
 
 
 async def get_llm_response(
@@ -256,6 +256,7 @@ async def get_llm_response(
         metadata["temperature"] = active_temperature
 
     session_metadata = metadata if metadata is not None else {}
+    session_metadata.setdefault("api_calls", [])
 
     if routing_decision is None and decision_model is not None and resolved_mode != GROUNDING_MODE_OFF:
         routing_decision = await decide_message_routing(
@@ -280,6 +281,12 @@ async def get_llm_response(
         metadata["decision_web_search"] = bool(getattr(routing_decision, "needs_web_search", False))
         metadata["decision_image_processing"] = bool(getattr(routing_decision, "needs_image_processing", False))
         metadata["decision_search_query"] = getattr(routing_decision, "search_query", None)
+        dec_records = getattr(routing_decision, "usage_records", None)
+        if dec_records and not any(
+            isinstance(c, dict) and c.get("stage") == "decision"
+            for c in session_metadata["api_calls"]
+        ):
+            session_metadata["api_calls"].extend(dict(c) for c in dec_records if isinstance(c, dict))
 
     if resolved_mode == GROUNDING_MODE_GOOGLE:
         should_use_google = bool(getattr(routing_decision, "needs_web_search", False)) if routing_decision is not None else True
@@ -289,6 +296,7 @@ async def get_llm_response(
                     await status_callback("🌐 Searching with Google Grounding...")
                 except Exception as cb_err:
                     print(f"Error calling status_callback: {cb_err}")
+            session_metadata["_current_stage"] = "response"
             return await query_llm(
                 prompt,
                 system_prompt,
@@ -307,6 +315,7 @@ async def get_llm_response(
             )
 
         session_metadata["grounding_used"] = False
+        session_metadata["_current_stage"] = "response"
         if status_callback:
             try:
                 await status_callback("⏳ Generating response...")
@@ -332,6 +341,7 @@ async def get_llm_response(
     if resolved_mode == GROUNDING_MODE_WEBSEARCH:
         if routing_decision is not None and not getattr(routing_decision, "needs_web_search", False):
             session_metadata["grounding_used"] = False
+            session_metadata["_current_stage"] = "response"
             if status_callback:
                 try:
                     await status_callback("⏳ Generating response...")
@@ -398,6 +408,7 @@ async def get_llm_response(
             routing_decision=routing_decision
         )
 
+    session_metadata["_current_stage"] = "response"
     return await query_llm(
         prompt,
         system_prompt,

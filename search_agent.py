@@ -348,6 +348,7 @@ async def run_search_augmented_generation(
             print("Decision: No web search needed. Proceeding to standard generation.")
             if metadata is not None:
                 metadata["grounding_used"] = False
+                metadata["_current_stage"] = "response"
             await _safe_update_status(status_callback, "⏳ Generating response...")
             return await _invoke_query_llm(prompt, system_prompt, history, images)
 
@@ -360,6 +361,8 @@ async def run_search_augmented_generation(
             skip_step1 = True
 
     if not skip_step1:
+        if metadata is not None:
+            metadata["_current_stage"] = "search_agent"
         if images:
             img_desc = "image" if len(images) == 1 else f"{len(images)} images"
             await _safe_update_status(status_callback, f"🖼️ Inspecting {img_desc} content...")
@@ -411,6 +414,7 @@ async def run_search_augmented_generation(
         print("Decision: No web search needed. Proceeding to standard generation.")
         if metadata is not None:
             metadata["grounding_used"] = False
+            metadata["_current_stage"] = "response"
         await _safe_update_status(status_callback, "⏳ Generating response...")
         return await _invoke_query_llm(prompt, system_prompt, history, images)
 
@@ -517,6 +521,8 @@ async def run_search_augmented_generation(
             "What is your next action? (READ: <url>, SEARCH: <query>, or READY)"
         )
 
+        if metadata is not None:
+            metadata["_current_stage"] = "search_agent"
         next_action_result = await query_llm_fn(reasoning_prompt, agent_reasoning_system, [])
         if not next_action_result:
             break
@@ -567,12 +573,16 @@ async def run_search_augmented_generation(
         f"=== WEB SEARCH RESEARCH ===\n{research_summary}\n=== END RESEARCH ==="
     )
 
+    if metadata is not None:
+        metadata["_current_stage"] = "response"
     final_response = await _invoke_query_llm(prompt, augmented_system_prompt, history, images)
     if not final_response or final_response.startswith("⚠️"):
         return final_response
 
     if metadata is not None:
         metadata["grounding_used"] = bool(gathered_context)
+        metadata["web_search_queries"] = sorted(searched_queries)
+        metadata["web_search_pages_read"] = len(read_urls)
 
     # Post-process to ensure formatting of "Source: [Website - Article Title](<URL>)"
     final_response = format_response_sources(
