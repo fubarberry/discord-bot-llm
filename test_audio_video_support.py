@@ -431,6 +431,7 @@ def _make_bot(tmp_dir: str) -> bot_mod.LLMBot:
     b.video_role_name = None
     b.daily_budget_usd = 0.0
     b.monthly_budget_usd = 0.0
+    b.long_response_file_threshold = 2000
     b.media_usage_file = os.path.join(tmp_dir, "media_usage.json")
     b._media_usage = {}
     b.media_cache_file = os.path.join(tmp_dir, "media_cache.json")
@@ -2016,6 +2017,287 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
         self.assertEqual(tmp_files, ["files/u1"])
         self.assertNotIn("data", vids[0])
         self.assertEqual(vids[0]["gemini_file_uri"], "https://example/f/u1")
+
+    def test_resolve_downgraded_video_mode_matrix(self):
+        self.assertEqual(media_utils.resolve_downgraded_video_mode("agentic", "transcript_only"), ("transcript_only", True))
+        self.assertEqual(media_utils.resolve_downgraded_video_mode("agentic", "audio_only"), ("audio_only", True))
+        self.assertEqual(media_utils.resolve_downgraded_video_mode("audio_only", "transcript_only"), ("transcript_only", True))
+        self.assertEqual(media_utils.resolve_downgraded_video_mode("agentic", "agentic"), ("agentic", False))
+        # Upgrades strictly blocked
+        self.assertEqual(media_utils.resolve_downgraded_video_mode("audio_only", "agentic"), ("audio_only", False))
+        self.assertEqual(media_utils.resolve_downgraded_video_mode("transcript_only", "audio_only"), ("transcript_only", False))
+        self.assertEqual(media_utils.resolve_downgraded_video_mode("transcript_only", "agentic"), ("transcript_only", False))
+        # Never switches to off or accepts invalid values
+        self.assertEqual(media_utils.resolve_downgraded_video_mode("agentic", "off"), ("agentic", False))
+        self.assertEqual(media_utils.resolve_downgraded_video_mode("agentic", "bogus"), ("agentic", False))
+        self.assertEqual(media_utils.resolve_downgraded_video_mode("off", "transcript_only"), ("off", False))
+
+    def test_decision_model_video_mode_choice_and_json_fallback(self):
+        media_ctx = {"has_video_candidates": True, "has_image_candidates": False, "has_audio_candidates": False}
+        captured = {}
+
+        async def _fake_dec(input_text, questions, model_name, timeout):
+            captured["questions"] = questions
+            return {
+                "answers": {
+                    "video_processing": {"type": "noul", "noul": 0.96, "confidence": 0.96},
+                    "video_processing_mode": {"type": "choice", "choice": "transcript_only", "confidence": 0.91},
+                }
+            }
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "k"}):
+            dec = asyncio.run(
+                decision_agent.decide_message_routing(
+                    prompt="give me a timestamped transcript of this video",
+                    media_context=media_ctx,
+                    allow_web_search=False,
+                    allow_video=True,
+                    configured_video_mode="agentic",
+                    query_gemini_decision_fn=_fake_dec,
+                )
+            )
+        self.assertEqual(captured["questions"]["video_processing_mode"]["type"], "choice")
+        self.assertTrue(dec.needs_video_processing)
+        self.assertEqual(dec.suggested_video_mode, "transcript_only")
+
+        # High-confidence audio_only accepted; low-confidence (< 0.6) downgrade ignored
+        d_ao = decision_agent.parse_decisions_api_response(
+            {
+                "answers": {
+                    "video_processing": {"noul": 0.9},
+                    "video_processing_mode": {"type": "choice", "choice": "audio_only", "confidence": 0.78},
+                }
+            },
+            allow_web_search=False,
+            has_video=True,
+            allow_video=True,
+        )
+        self.assertEqual(d_ao.suggested_video_mode, "audio_only")
+
+        d_low = decision_agent.parse_decisions_api_response(
+            {
+                "answers": {
+                    "video_processing": {"noul": 0.9},
+                    "video_processing_mode": {"type": "choice", "choice": "transcript_only", "confidence": 0.45},
+                }
+            },
+            allow_web_search=False,
+            has_video=True,
+            allow_video=True,
+        )
+        self.assertIsNone(d_low.suggested_video_mode)
+
+        # Forced None when video_processing=false
+        d_off = decision_agent.parse_decisions_api_response(
+            {
+                "answers": {
+                    "video_processing": {"noul": 0.1},
+                    "video_processing_mode": {"type": "choice", "choice": "transcript_only", "confidence": 0.99},
+                }
+            },
+            allow_web_search=False,
+            has_video=True,
+            allow_video=True,
+        )
+        self.assertFalse(d_off.needs_video_processing)
+        self.assertIsNone(d_off.suggested_video_mode)
+
+        # Skipped when configured_video_mode == "transcript_only"
+        captured2 = {}
+
+        async def _fake_dec_tr(input_text, questions, model_name, timeout):
+            captured2["questions"] = questions
+            return {"answers": {"video_processing": {"noul": 0.95}}}
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "k"}):
+            asyncio.run(
+                decision_agent.decide_message_routing(
+                    prompt="summarize this",
+                    media_context=media_ctx,
+                    allow_web_search=False,
+                    allow_video=True,
+                    configured_video_mode="transcript_only",
+                    query_gemini_decision_fn=_fake_dec_tr,
+                )
+            )
+        self.assertNotIn("video_processing_mode", captured2["questions"])
+
+        # JSON fallback parsing
+        j_tr = decision_agent.parse_routing_decision(
+            '{"web_search": false, "video_processing": true, "video_mode": "transcript_only"}',
+            allow_web_search=False,
+            has_video=True,
+            allow_video=True,
+        )
+        self.assertEqual(j_tr.suggested_video_mode, "transcript_only")
+        j_ao = decision_agent.parse_routing_decision(
+            '{"web_search": false, "video_processing": true, "video_mode": "audio_only"}',
+            allow_web_search=False,
+            has_video=True,
+            allow_video=True,
+        )
+        self.assertEqual(j_ao.suggested_video_mode, "audio_only")
+        j_bad = decision_agent.parse_routing_decision(
+            '{"web_search": false, "video_processing": true, "video_mode": "off"}',
+            allow_web_search=False,
+            has_video=True,
+            allow_video=True,
+        )
+        self.assertIsNone(j_bad.suggested_video_mode)
+
+    def test_end_to_end_transcript_auto_downgrade_and_txt_attachment(self):
+        yt_url = "https://www.youtube.com/watch?v=9hE5-98ZeCg"
+        long_transcript = "\n".join(
+            f"[00:{i:02d}] This is line {i} of the detailed timestamped transcript for testing attachment output."
+            for i in range(80)
+        )
+        self.assertGreater(len(long_transcript), 4500)
+        self.bot.video_processing_mode = media_utils.VIDEO_MODE_AGENTIC
+        dec = decision_agent.RoutingDecision(
+            needs_web_search=False,
+            needs_video_processing=True,
+            suggested_video_mode="transcript_only",
+        )
+        long_meta = {
+            "duration_seconds": 2700.0,
+            "is_live": False,
+            "is_private_or_unavailable": False,
+            "title": "Deep Dive Talk!",
+        }
+
+        async def _fake_tr_llm(prompt, sys_p, **kwargs):
+            kwargs["metadata"]["provider"] = "GEMINI"
+            kwargs["metadata"]["model"] = kwargs["model"]
+            kwargs["metadata"]["video_processing_mode"] = kwargs["video_mode"]
+            return long_transcript
+
+        # 1. Non-webhook path attaches via message.reply(content=..., file=...)
+        msg_nw = _make_discord_message(110, f"give me a timestamped transcript for 12:00-14:00 of {yt_url}", bot_user=self.bot.user)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=dec)) as mock_dec, \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=long_meta)), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(side_effect=_fake_tr_llm)) as mock_llm:
+            asyncio.run(self.bot.on_message(msg_nw))
+
+        self.assertEqual(mock_dec.call_args.kwargs["configured_video_mode"], "agentic")
+        self.assertEqual(mock_llm.call_args.kwargs["video_mode"], "transcript_only")
+        # Reply called twice: first for early status, second for final .txt attachment reply
+        self.assertEqual(msg_nw.reply.call_count, 2)
+        final_kwargs = msg_nw.reply.call_args_list[1].kwargs
+        self.assertLessEqual(len(final_kwargs["content"]), 2000)
+        self.assertIn("transcript-only mode (clip 12:00–14:00) (auto-downgraded)", final_kwargs["content"])
+        self.assertIn("transcript_deep_dive_talk.txt", final_kwargs["content"])
+        self.assertEqual(final_kwargs["file"].filename, "transcript_deep_dive_talk.txt")
+        self.assertEqual(final_kwargs["file"].fp.read().decode("utf-8"), long_transcript)
+        msg_nw._status_msg.delete.assert_awaited_once()
+        # History caps oversized assistant response
+        self.assertIn("attached as transcript_deep_dive_talk.txt", self.bot.message_history[55][1]["content"])
+
+        # 2. Webhook path sends file_bytes + filename via send_via_webhook
+        self.bot.send_via_webhook = AsyncMock(return_value=True)
+        msg_wh = _make_discord_message(111, f"give me a timestamped transcript of {yt_url}", bot_user=self.bot.user)
+        short_meta = {"duration_seconds": 90.0, "is_live": False, "is_private_or_unavailable": False, "title": "Quick Clip"}
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=dec)), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=short_meta)), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(side_effect=_fake_tr_llm)):
+            asyncio.run(self.bot.on_message(msg_wh))
+
+        wh_kwargs = self.bot.send_via_webhook.call_args.kwargs
+        self.assertEqual(wh_kwargs["filename"], "transcript_quick_clip.txt")
+        self.assertEqual(wh_kwargs["file_bytes"].decode("utf-8"), long_transcript)
+        self.assertLessEqual(len(wh_kwargs["content"]), 2000)
+        self.assertIn("transcript-only mode (auto-downgraded)", wh_kwargs["content"])
+        msg_wh._status_msg.delete.assert_awaited_once()
+
+    def test_decision_downgrade_never_upgrades_or_overrides_budget_saver(self):
+        yt_url = "https://www.youtube.com/watch?v=9hE5-98ZeCg"
+        short_meta = {"duration_seconds": 60.0, "is_live": False, "is_private_or_unavailable": False, "title": "Clip"}
+        dec_ag = decision_agent.RoutingDecision(needs_video_processing=True, suggested_video_mode="agentic")
+
+        async def _fake_llm(prompt, sys_p, **kwargs):
+            kwargs["metadata"]["provider"] = "GEMINI"
+            kwargs["metadata"]["model"] = kwargs["model"]
+            kwargs["metadata"]["video_processing_mode"] = kwargs["video_mode"]
+            return "Ok."
+
+        # Configured audio_only + decision suggests agentic -> stays audio_only
+        self.bot.video_processing_mode = media_utils.VIDEO_MODE_AUDIO_ONLY
+        m1 = _make_discord_message(120, f"check {yt_url}", bot_user=self.bot.user)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=dec_ag)), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=short_meta)), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(side_effect=_fake_llm)) as mock_llm1:
+            asyncio.run(self.bot.on_message(m1))
+        self.assertEqual(mock_llm1.call_args.kwargs["video_mode"], "audio_only")
+        self.assertNotIn("auto-downgraded", m1._status_msg.edit.call_args.kwargs["content"])
+
+        # Configured agentic + budget saver >= 75% + decision suggests agentic -> stays audio_only (budget saver)
+        self.bot.video_processing_mode = media_utils.VIDEO_MODE_AGENTIC
+        self.bot.daily_budget_usd = 1.0
+        self.bot.record_api_spend(0.80)
+        m2 = _make_discord_message(121, f"check {yt_url}", bot_user=self.bot.user)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=dec_ag)), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=short_meta)), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(side_effect=_fake_llm)) as mock_llm2:
+            asyncio.run(self.bot.on_message(m2))
+        self.assertEqual(mock_llm2.call_args.kwargs["video_mode"], "audio_only")
+        self.assertIn("(budget saver)", m2._status_msg.edit.call_args.kwargs["content"])
+        self.assertNotIn("auto-downgraded", m2._status_msg.edit.call_args.kwargs["content"])
+
+    def test_longoutput_command_info_help_and_setup(self):
+        # Validation: 100 rejected
+        admin = _make_interaction(user_id=1, is_admin=True)
+        admin.client = self.bot
+        asyncio.run(bot_mod.long_output_command.callback(admin, threshold=100))
+        self.assertIn("500", admin.response.send_message.call_args.args[0])
+
+        # Valid update
+        admin2 = _make_interaction(user_id=1, is_admin=True)
+        admin2.client = self.bot
+        asyncio.run(bot_mod.long_output_command.callback(admin2, threshold=3000))
+        self.assertEqual(self.bot.long_response_file_threshold, 3000)
+        self.bot.save_settings.assert_called()
+
+        # 0 disables file attachments and chunks across multiple messages
+        admin3 = _make_interaction(user_id=1, is_admin=True)
+        admin3.client = self.bot
+        asyncio.run(bot_mod.long_output_command.callback(admin3, threshold=0))
+        self.assertEqual(self.bot.long_response_file_threshold, 0)
+
+        msg = _make_discord_message(130, "long essay", bot_user=self.bot.user)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision())), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value="Word " * 700)):
+            asyncio.run(self.bot.on_message(msg))
+        self.assertEqual(msg.reply.call_count, 1)  # Only early status reply
+        self.assertTrue(msg.channel.send.await_count >= 1)
+
+        # /info shows 📄 Long Output File and decision_video_mode
+        self.bot.long_response_file_threshold = 2000
+        self.bot.last_response_info = {
+            "provider": "GEMINI",
+            "model": "gemini-4-hydrogen",
+            "decision_web_search": False,
+            "decision_image_processing": False,
+            "decision_video_processing": True,
+            "decision_video_mode": "transcript_only",
+        }
+        info_inter = _make_interaction(user_id=1, is_admin=True)
+        info_inter.client = self.bot
+        asyncio.run(bot_mod.info_command.callback(info_inter))
+        info_embed = info_inter.response.send_message.call_args.kwargs["embed"]
+        fields = {f.name: f.value for f in info_embed.fields}
+        self.assertEqual(fields["📄 Long Output File"], "Attach `.txt` if `>2,000` chars")
+        self.assertIn("Video: **Yes** (`transcript_only`)", fields["🧭 Decision Routing"])
+
+        # /help stays <= 25 fields and setup() registers longoutput
+        help_inter = _make_interaction(user_id=1)
+        help_inter.client = self.bot
+        asyncio.run(bot_mod.help_command.callback(help_inter))
+        help_embed = help_inter.response.send_message.call_args.kwargs["embed"]
+        self.assertLessEqual(len(help_embed.fields), 25)
+        self.assertTrue(any("/longoutput" in f.name for f in help_embed.fields))
+
+        fresh_bot = _make_bot(self._tmp.name)
+        asyncio.run(bot_mod.setup(fresh_bot))
+        self.assertIn("longoutput", {c.name for c in fresh_bot.tree.get_commands()})
 
 
 if __name__ == "__main__":

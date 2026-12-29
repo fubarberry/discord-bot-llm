@@ -3,7 +3,7 @@ import os
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from llm_client_gemini import (
     get_llm_response as get_gemini_response,
@@ -24,6 +24,7 @@ class RoutingDecision:
     needs_image_processing: bool = False
     needs_audio_processing: bool = False
     needs_video_processing: bool = False
+    suggested_video_mode: Optional[str] = None
     needs_image_generation: bool = False
     wants_transparent_background: bool = False
     wants_user_pfp: bool = False
@@ -279,6 +280,58 @@ def _normalize_query(val: Any) -> Optional[str]:
     return text
 
 
+def _normalize_suggested_video_mode(val: Any) -> Optional[str]:
+    """Normalizes a suggested video mode to 'agentic', 'audio_only', or 'transcript_only' (never 'off')."""
+    if not isinstance(val, str):
+        return None
+    cleaned = val.strip().lower().replace("-", "_").replace(" ", "_")
+    if not cleaned or cleaned in ("null", "none", "n/a", "nil", "off"):
+        return None
+    if cleaned in ("agentic", "default", "full", "smart", "auto"):
+        return "agentic"
+    if cleaned in ("audio_only", "audioonly", "audio", "sound_only", "sound"):
+        return "audio_only"
+    if cleaned in ("transcript_only", "transcriptonly", "transcript", "text", "captions"):
+        return "transcript_only"
+    return None
+
+
+def _extract_choice_value(
+    answer_entry: Any,
+    valid_choices: Tuple[str, ...],
+    min_downgrade_confidence: float = 0.6,
+) -> Optional[str]:
+    """
+    Extracts a validated choice ID from a Gemini Decisions API `ChoiceAnswer` object or string.
+    Downgrade choices ('audio_only', 'transcript_only') require confidence/probability >= min_downgrade_confidence
+    when a numeric confidence score is provided.
+    """
+    raw_choice: Optional[str] = None
+    confidence: Optional[float] = None
+
+    if isinstance(answer_entry, str):
+        raw_choice = answer_entry
+    elif isinstance(answer_entry, dict):
+        for key in ("choice", "selected", "value"):
+            if isinstance(answer_entry.get(key), str):
+                raw_choice = answer_entry[key]
+                break
+        conf_val = answer_entry.get("confidence")
+        if isinstance(conf_val, (int, float)) and not isinstance(conf_val, bool):
+            confidence = float(conf_val)
+        elif raw_choice is not None and isinstance(answer_entry.get("probabilities"), dict):
+            prob_val = answer_entry["probabilities"].get(raw_choice)
+            if isinstance(prob_val, (int, float)) and not isinstance(prob_val, bool):
+                confidence = float(prob_val)
+
+    normalized = _normalize_suggested_video_mode(raw_choice)
+    if normalized is None or normalized not in valid_choices:
+        return None
+    if normalized in ("audio_only", "transcript_only") and confidence is not None and confidence < min_downgrade_confidence:
+        return None
+    return normalized
+
+
 def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
     """Strips markdown code fences and attempts to parse a JSON object from raw model output."""
     cleaned = text.strip()
@@ -328,6 +381,7 @@ def parse_routing_decision(
     needs_image_processing = has_media
     needs_audio_processing = False
     needs_video_processing = False
+    suggested_video_mode: Optional[str] = None
     needs_image_generation = False
     wants_transparent_background = False
     wants_user_pfp = False
@@ -367,6 +421,13 @@ def parse_routing_decision(
         )
         if vid_key is not None:
             needs_video_processing = _coerce_bool(parsed_dict[vid_key], default=False)
+
+        vmode_key = next(
+            (k for k in ("video_mode", "video_processing_mode", "suggested_video_mode") if k in parsed_dict),
+            None
+        )
+        if vmode_key is not None:
+            suggested_video_mode = _normalize_suggested_video_mode(parsed_dict[vmode_key])
 
         gen_key = next(
             (k for k in ("image_generation", "needs_image_generation", "generate_image", "image_edit") if k in parsed_dict),
@@ -418,6 +479,10 @@ def parse_routing_decision(
         if vid_match:
             needs_video_processing = _coerce_bool(vid_match.group(1), default=False)
 
+        vmode_match = re.search(r"VIDEO_MODE\s*:\s*([a-zA-Z_-]+)", raw_str, re.IGNORECASE)
+        if vmode_match:
+            suggested_video_mode = _normalize_suggested_video_mode(vmode_match.group(1))
+
         gen_match = re.search(r"IMAGE_GENERATION\s*:\s*(true|false|yes|no)", raw_str, re.IGNORECASE)
         if gen_match:
             needs_image_generation = _coerce_bool(gen_match.group(1), default=False)
@@ -445,6 +510,8 @@ def parse_routing_decision(
 
     if not (has_video and allow_video):
         needs_video_processing = False
+    if not needs_video_processing:
+        suggested_video_mode = None
 
     if not allow_image_generation:
         needs_image_generation = False
@@ -460,6 +527,7 @@ def parse_routing_decision(
         needs_image_processing=needs_image_processing,
         needs_audio_processing=needs_audio_processing,
         needs_video_processing=needs_video_processing,
+        suggested_video_mode=suggested_video_mode,
         needs_image_generation=needs_image_generation,
         wants_transparent_background=wants_transparent_background,
         wants_user_pfp=wants_user_pfp,
@@ -477,6 +545,7 @@ def _build_decision_system_prompt(
     allow_video: bool = True,
     video_already_processed: bool = False,
     audio_already_processed: bool = False,
+    ask_video_mode: bool = True,
 ) -> str:
     """Builds the system instruction for the decision routing model."""
     ws_rule = (
@@ -540,6 +609,18 @@ def _build_decision_system_prompt(
             f"can be answered from existing context without re-processing the video.{already_vid}\n"
         )
         schema_fields.append('"video_processing": true/false')
+        if ask_video_mode:
+            extra_rules += (
+                '- video_mode: if video_processing is true, pick the lowest-cost sufficient mode from '
+                '"transcript_only", "audio_only", or "agentic"; otherwise null.\n'
+                '  * "transcript_only": transcripts, timestamped transcripts, captions, exact quotes, spoken words, '
+                'or purely speech/dialogue Q&A/summaries needing neither visual frames nor audio tone/music.\n'
+                '  * "audio_only": music, lyrics, singing, sound effects, background audio, tone/emotion, accents, '
+                'or speaker voice distinction without needing visual frames.\n'
+                '  * "agentic": visual content (on-screen text, slides, code, charts, objects, people, actions, scenes) '
+                'or general open-ended video analysis / bare video links where visual details may matter.\n'
+            )
+            schema_fields.append('"video_mode": "agentic"|"audio_only"|"transcript_only"|null')
 
     if allow_image_generation:
         gen_rule = (
@@ -588,8 +669,9 @@ def _build_decisions_api_questions(
     allow_video: bool = True,
     video_already_processed: bool = False,
     audio_already_processed: bool = False,
+    ask_video_mode: bool = True,
 ) -> Dict[str, Dict[str, Any]]:
-    """Builds the structured `noul` (yes/no) question map for the Gemini Decisions API."""
+    """Builds the structured `noul` and `choice` question map for the Gemini Decisions API."""
     questions: Dict[str, Dict[str, Any]] = {}
 
     if allow_web_search:
@@ -681,6 +763,28 @@ def _build_decisions_api_questions(
                 ),
             },
         }
+        if ask_video_mode:
+            questions["video_processing_mode"] = {
+                "type": "choice",
+                "instructions": (
+                    "If the video needs to be processed, which lowest-cost video processing mode is sufficient "
+                    "to accurately answer the user's request?"
+                ),
+                "criteria": {
+                    "agentic": (
+                        "Needs visual content (on-screen text, slides, code, charts, objects, people, actions, "
+                        "or scenes), or is a general open-ended video analysis / bare video link where visual details may matter."
+                    ),
+                    "audio_only": (
+                        "Needs music, lyrics, singing, sound effects, background audio, tone/emotion, accents, "
+                        "or speaker voice distinction without needing visual frames."
+                    ),
+                    "transcript_only": (
+                        "Only needs transcripts, timestamped transcripts, captions, exact quotes, spoken words, "
+                        "or purely speech/dialogue Q&A or summaries needing neither visual frames nor audio tone/music."
+                    ),
+                },
+            }
 
     if allow_image_generation:
         questions["image_generation"] = {
@@ -805,11 +909,18 @@ def parse_decisions_api_response(
         )
 
     needs_video_processing = False
+    suggested_video_mode: Optional[str] = None
     if has_video and allow_video and "video_processing" in answers:
         needs_video_processing = _extract_noul_bool(
             answers["video_processing"],
             threshold=threshold,
             default=False,
+        )
+    if needs_video_processing and "video_processing_mode" in answers:
+        suggested_video_mode = _extract_choice_value(
+            answers["video_processing_mode"],
+            valid_choices=("agentic", "audio_only", "transcript_only"),
+            min_downgrade_confidence=0.6,
         )
 
     needs_image_generation = False
@@ -845,6 +956,7 @@ def parse_decisions_api_response(
         needs_image_processing=needs_image_processing,
         needs_audio_processing=needs_audio_processing,
         needs_video_processing=needs_video_processing,
+        suggested_video_mode=suggested_video_mode,
         needs_image_generation=needs_image_generation,
         wants_transparent_background=wants_transparent_background,
         wants_user_pfp=wants_user_pfp,
@@ -894,6 +1006,7 @@ async def decide_message_routing(
     allow_image_generation: bool = False,
     allow_audio: bool = True,
     allow_video: bool = True,
+    configured_video_mode: Optional[str] = None,
     decision_model: Optional[str] = None,
     fallback_model: Optional[str] = None,
     active_provider: Optional[str] = None,
@@ -907,7 +1020,8 @@ async def decide_message_routing(
 ) -> Optional[RoutingDecision]:
     """
     Runs the decision model (defaulting to gemini-decision-1) to determine whether
-    web search, image/audio/video processing, and/or image generation/editing are needed for a message.
+    web search, image/audio/video processing (plus video mode downgrades), and/or
+    image generation/editing are needed for a message.
     """
     media_flags = _extract_media_flags(media_context)
     has_media = media_flags["has_images"]
@@ -934,6 +1048,12 @@ async def decide_message_routing(
             wants_transparent_background=False,
         )
 
+    ask_video_mode = bool(
+        has_video
+        and allow_video
+        and (configured_video_mode or "").strip().lower() != "transcript_only"
+    )
+
     target_decision_model = decision_model or get_default_decision_model()
     target_fallback_model = fallback_model
     gemini_fn = query_gemini_fn or get_gemini_response
@@ -959,6 +1079,7 @@ async def decide_message_routing(
         allow_video=allow_video,
         video_already_processed=video_already_processed,
         audio_already_processed=audio_already_processed,
+        ask_video_mode=ask_video_mode,
     )
 
     tried_gemini_models = set()
@@ -1000,6 +1121,7 @@ async def decide_message_routing(
                 allow_video=allow_video,
                 video_already_processed=video_already_processed,
                 audio_already_processed=audio_already_processed,
+                ask_video_mode=ask_video_mode,
             )
             try:
                 api_resp = await decisions_fn(

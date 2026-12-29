@@ -29,5 +29,6 @@
     "enable_members_intent": false,
     "run_in_background": false,
     "max_history": 15,
-    "temperature": 0.7
+    "temperature": 0.7,
+    "long_response_file_threshold": 2000
 }

@@ -51,6 +51,7 @@ from media_utils import (
     MAX_CACHED_SUMMARY_CHARS,
     MAX_GLOBAL_CONCURRENT_MEDIA,
     normalize_video_mode,
+    resolve_downgraded_video_mode,
     format_video_mode,
     format_duration,
     parse_timestamp_clip,
@@ -69,6 +70,12 @@ from media_utils import (
 )
 from search_agent import consolidate_source_citations
 from pricing import build_api_call_record, format_usd, summarize_request_cost
+from settings_menu import (
+    SettingsMenuView,
+    SETTINGS_CATEGORY_CHOICES,
+    normalize_settings_category,
+    is_interaction_admin,
+)
 from datetime import datetime, timezone
 import io
 import json
@@ -96,6 +103,8 @@ EMBED_UNFURL_WAIT_TIMEOUT = 2.0
 EMBED_UNFURL_FALLBACK_DELAY = 0.8
 MAX_PROCESSED_MEDIA_PER_CHANNEL = 30
 UNKNOWN_AUDIO_DURATION_MAX_BYTES = 2 * 1024 * 1024
+DEFAULT_LONG_RESPONSE_FILE_THRESHOLD = 2000
+MAX_HISTORY_ASSISTANT_CHARS = 6000
 POPULAR_GEMINI_VIDEO_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
@@ -1040,6 +1049,77 @@ def chunk_discord_message(content: str, max_len: int = 2000) -> List[str]:
     return chunks or [content]
 
 
+def _build_response_text_filename(
+    prompt: str,
+    videos: List[Dict[str, Any]],
+    audio: List[Dict[str, Any]],
+    actual_video_mode: Optional[str],
+) -> str:
+    """Builds a safe ASCII .txt filename for attaching long responses."""
+    raw_label = ""
+    if videos and isinstance(videos[0], dict):
+        raw_label = str(videos[0].get("title") or videos[0].get("label") or videos[0].get("filename") or "")
+    elif audio and isinstance(audio[0], dict):
+        raw_label = str(audio[0].get("label") or audio[0].get("filename") or "")
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_label).strip("_").lower()[:40]
+
+    wants_transcript = (
+        actual_video_mode == VIDEO_MODE_TRANSCRIPT_ONLY
+        or "transcript" in (prompt or "").lower()
+    )
+    if wants_transcript:
+        return f"transcript_{slug}.txt" if slug else "transcript.txt"
+    if videos:
+        return f"video_{slug}.txt" if slug else "video_response.txt"
+    if audio:
+        return f"audio_{slug}.txt" if slug else "audio_response.txt"
+    return "response.txt"
+
+
+def _build_long_response_message(
+    clean_body: str,
+    filename: str,
+    footer_lines: List[str],
+    max_len: int = 2000,
+) -> str:
+    """
+    Formats a concise <= max_len Discord reply summarizing an attached .txt output,
+    including a safe preview snippet and all trailing -# footer lines.
+    """
+    header = f"📄 Response is {len(clean_body):,} characters — full output attached as `{filename}`."
+    footer_block = "\n".join(line for line in footer_lines if line)
+    suffix = f"\n{footer_block}" if footer_block else ""
+    overhead = len(header) + len(suffix)
+    available = max_len - overhead
+
+    preview = ""
+    if available > 40:
+        target = min(450, available - 4)  # room for "\n\n" and optional closing fence
+        snippet = clean_body[:target]
+        if len(clean_body) > target:
+            nl_cut = snippet.rfind("\n")
+            ws_cut = max(snippet.rfind(" "), snippet.rfind("\t"))
+            if nl_cut >= target // 2:
+                snippet = snippet[:nl_cut]
+            elif ws_cut >= target // 2:
+                snippet = snippet[:ws_cut]
+            snippet = snippet.rstrip() + "..."
+        if snippet.count("```") % 2 == 1:
+            fence_close = "\n```"
+            if len(header) + 2 + len(snippet) + len(fence_close) + len(suffix) <= max_len:
+                snippet += fence_close
+            else:
+                snippet = snippet[:max(0, max_len - len(header) - 2 - len(fence_close) - len(suffix) - 3)].rstrip() + "..." + fence_close
+        candidate = f"\n\n{snippet}" if snippet else ""
+        if len(header) + len(candidate) + len(suffix) <= max_len:
+            preview = candidate
+
+    msg = f"{header}{preview}{suffix}"
+    if len(msg) > max_len:
+        msg = f"{header}{suffix}"[:max_len]
+    return msg
+
+
 MAX_ROLE_MEMBERS_FOR_PING = 5
 
 
@@ -1168,6 +1248,7 @@ class VideoFallbackView(_BaseDiscordView):
         fallback_info: Dict[str, Any],
         pending_gemini_files: Optional[List[str]] = None,
         timeout: float = 120.0,
+        reply_message: Any = None,
     ):
         if _BaseDiscordView is not object:
             try:
@@ -1183,6 +1264,7 @@ class VideoFallbackView(_BaseDiscordView):
         self.channel = channel
         self.author_id = author_id
         self.status_msg = status_msg
+        self.reply_message = reply_message
         self.prompt = prompt
         self.history = history
         self.current_system_prompt = current_system_prompt
@@ -1421,6 +1503,7 @@ class VideoFallbackView(_BaseDiscordView):
                     fallback_info=resp_metadata["agentic_fallback_required"],
                     pending_gemini_files=all_pending_files,
                     timeout=self.timeout or 120.0,
+                    reply_message=self.reply_message,
                 )
                 handed_off_to_new_view = True
                 await self._edit_status(llm_response or "⚠️ Agentic Video Mode unavailable.", view=new_view)
@@ -1449,6 +1532,7 @@ class VideoFallbackView(_BaseDiscordView):
                 images=self.images,
                 audio=self.audio,
                 videos=self.videos,
+                reply_message=self.reply_message,
             )
         except Exception as exc:
             print(f"Error in VideoFallbackView action: {exc}")
@@ -1716,6 +1800,16 @@ class LLMBot(commands.Bot):
         self.run_in_background = self.settings.get("run_in_background", os.getenv("RUN_IN_BACKGROUND", "false").lower() == "true")
         self.max_history = int(self.settings.get("max_history", os.getenv("MAX_HISTORY", 15)))
         self.temperature = float(self.settings.get("temperature", 0.7))
+        try:
+            raw_long_thresh = int(
+                self.settings.get(
+                    "long_response_file_threshold",
+                    os.getenv("LONG_RESPONSE_FILE_THRESHOLD", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD),
+                )
+            )
+            self.long_response_file_threshold = 0 if raw_long_thresh <= 0 else max(500, min(20000, raw_long_thresh))
+        except (TypeError, ValueError):
+            self.long_response_file_threshold = DEFAULT_LONG_RESPONSE_FILE_THRESHOLD
         self.last_random_prompt = None # This doesn't need to be persisted
         self.last_random_prompt_name = None
         self.last_response_info = None # Information about the last response generated
@@ -2150,7 +2244,8 @@ class LLMBot(commands.Bot):
             "enable_members_intent": self.enable_members_intent,
             "run_in_background": self.run_in_background,
             "max_history": self.max_history,
-            "temperature": self.temperature
+            "temperature": self.temperature,
+            "long_response_file_threshold": self.long_response_file_threshold,
         }
         try:
             with open("settings.json", "w") as f:
@@ -3001,11 +3096,13 @@ class LLMBot(commands.Bot):
         videos: Optional[List[Dict[str, Any]]] = None,
         budget_downgraded: bool = False,
         used_cached_media: bool = False,
+        decision_downgraded: bool = False,
+        reply_message: Any = None,
     ) -> None:
         """
         Records usage/cost metadata, updates text-only conversation history, increments
         media quotas, cooldowns, summary cache, and dedup history on success only,
-        appends footers, and delivers the reply.
+        appends footers, and delivers the reply (attaching a .txt file for long outputs).
         """
         images = images or []
         audio = audio or []
@@ -3087,6 +3184,7 @@ class LLMBot(commands.Bot):
             "decision_image_processing": resp_metadata.get("decision_image_processing", routing_decision.needs_image_processing if routing_decision else None),
             "decision_audio_processing": resp_metadata.get("decision_audio_processing", getattr(routing_decision, "needs_audio_processing", None) if routing_decision else None),
             "decision_video_processing": resp_metadata.get("decision_video_processing", getattr(routing_decision, "needs_video_processing", None) if routing_decision else None),
+            "decision_video_mode": resp_metadata.get("decision_video_mode", getattr(routing_decision, "suggested_video_mode", None) if routing_decision else None),
             "google_search_queries": resp_metadata.get("google_search_queries"),
             "web_search_queries": resp_metadata.get("web_search_queries"),
             "web_search_pages_read": resp_metadata.get("web_search_pages_read", 0),
@@ -3144,8 +3242,64 @@ class LLMBot(commands.Bot):
             history_tags.append(f"[Processed audio: {a_label}{dur_txt}{clip_txt}]")
         history_prompt = prompt if not history_tags else (f"{prompt}\n" + "\n".join(history_tags) if prompt else "\n".join(history_tags))
 
+        # Build footer lines before checking total output length
+        clean_body = consolidate_source_citations(llm_response).strip()
+        footer_lines: List[str] = []
+        if (current_prompt_name and current_prompt_name.lower() != "default") or self.random_mode:
+            random_suffix = " (random)" if self.random_mode else ""
+            footer_lines.append(f"-# System prompt: {current_prompt_name}{random_suffix}")
+
+        if resp_metadata.get("fallback_used"):
+            used_fallback = resp_metadata.get("fallback_model") or self.gemini_fallback_model
+            fb_reason = resp_metadata.get("fallback_reason")
+            reason_suffix = f" ({fb_reason})" if fb_reason else ""
+            footer_lines.append(f"-# Fallback model used: {used_fallback}{reason_suffix}")
+
+        # Append video mode / clip / budget-saver / auto-downgraded / cached-summary footer (matches search_agent._BOT_FOOTER_LINE_RE)
+        if videos:
+            clip_suffix = ""
+            for v in videos:
+                cs = v.get("clip_start_seconds")
+                ce = v.get("clip_end_seconds")
+                if cs is not None and ce is not None:
+                    clip_suffix = f" (clip {format_duration(cs)}–{format_duration(ce)})"
+                    break
+            qualifiers: List[str] = []
+            if budget_downgraded:
+                qualifiers.append("budget saver")
+            if decision_downgraded:
+                qualifiers.append("auto-downgraded")
+            qual_suffix = f" ({', '.join(qualifiers)})" if qualifiers else ""
+            if actual_video_mode == VIDEO_MODE_AUDIO_ONLY:
+                base_label = "audio-only mode"
+            elif actual_video_mode == VIDEO_MODE_TRANSCRIPT_ONLY:
+                base_label = "transcript-only mode"
+            else:
+                base_label = "agentic mode"
+            if actual_video_mode in (VIDEO_MODE_AUDIO_ONLY, VIDEO_MODE_TRANSCRIPT_ONLY) or clip_suffix or budget_downgraded or decision_downgraded:
+                footer_lines.append(f"-# Video processed: {base_label}{clip_suffix}{qual_suffix}")
+        elif used_cached_media:
+            footer_lines.append("-# Video context: cached summary")
+
+        discord_response = "\n".join([clean_body] + footer_lines) if footer_lines else clean_body
+        long_threshold = getattr(self, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD)
+        will_attach_file = bool(long_threshold > 0 and len(discord_response) > long_threshold)
+        attachment_filename = (
+            _build_response_text_filename(prompt, videos, audio, actual_video_mode)
+            if will_attach_file
+            else ""
+        )
+
         history.append({"role": "user", "content": history_prompt})
-        history.append({"role": "assistant", "content": llm_response})
+        if len(llm_response) > MAX_HISTORY_ASSISTANT_CHARS:
+            if will_attach_file and attachment_filename:
+                trunc_note = f"\n[...truncated in history; full {len(llm_response):,}-char output was attached as {attachment_filename}]"
+            else:
+                trunc_note = f"\n[...truncated in history; original length {len(llm_response):,} chars]"
+            history_assistant_text = llm_response[:MAX_HISTORY_ASSISTANT_CHARS].rstrip() + trunc_note
+        else:
+            history_assistant_text = llm_response
+        history.append({"role": "assistant", "content": history_assistant_text})
 
         # Keep the history to a manageable size
         if len(history) > self.max_history * 2:  # Each interaction is 2 messages
@@ -3163,40 +3317,6 @@ class LLMBot(commands.Bot):
             self.record_processed_media(channel_id, audio, kind="audio")
             self.cache_media_result(audio, kind="audio", summary_text=llm_response, prompt=prompt)
 
-        # Append notice if system prompt was altered from default or random mode is on
-        discord_response = consolidate_source_citations(llm_response)
-        if (current_prompt_name and current_prompt_name.lower() != "default") or self.random_mode:
-            random_suffix = " (random)" if self.random_mode else ""
-            discord_response = f"{discord_response.rstrip()}\n-# System prompt: {current_prompt_name}{random_suffix}"
-
-        # Append notice if fallback model was used
-        if resp_metadata.get("fallback_used"):
-            used_fallback = resp_metadata.get("fallback_model") or self.gemini_fallback_model
-            fb_reason = resp_metadata.get("fallback_reason")
-            reason_suffix = f" ({fb_reason})" if fb_reason else ""
-            discord_response = f"{discord_response.rstrip()}\n-# Fallback model used: {used_fallback}{reason_suffix}"
-
-        # Append video mode / clip / budget-saver / cached-summary footer (matches search_agent._BOT_FOOTER_LINE_RE)
-        if videos:
-            clip_suffix = ""
-            for v in videos:
-                cs = v.get("clip_start_seconds")
-                ce = v.get("clip_end_seconds")
-                if cs is not None and ce is not None:
-                    clip_suffix = f" (clip {format_duration(cs)}–{format_duration(ce)})"
-                    break
-            budget_suffix = " (budget saver)" if budget_downgraded else ""
-            if actual_video_mode == VIDEO_MODE_AUDIO_ONLY:
-                base_label = "audio-only mode"
-            elif actual_video_mode == VIDEO_MODE_TRANSCRIPT_ONLY:
-                base_label = "transcript-only mode"
-            else:
-                base_label = "agentic mode"
-            if actual_video_mode in (VIDEO_MODE_AUDIO_ONLY, VIDEO_MODE_TRANSCRIPT_ONLY) or clip_suffix or budget_downgraded:
-                discord_response = f"{discord_response.rstrip()}\n-# Video processed: {base_label}{clip_suffix}{budget_suffix}"
-        elif used_cached_media:
-            discord_response = f"{discord_response.rstrip()}\n-# Video context: cached summary"
-
         # Determine profile picture and username for current prompt
         profile = self.get_prompt_profile(current_prompt_name)
         avatar_url = profile.get("avatar_url")
@@ -3207,6 +3327,39 @@ class LLMBot(commands.Bot):
 
         if not avatar_url and self.user and hasattr(self.user, "display_avatar") and self.user.display_avatar:
             avatar_url = self.user.display_avatar.url
+
+        if will_attach_file:
+            attachment_bytes = clean_body.encode("utf-8")
+            summary_content = _build_long_response_message(clean_body, attachment_filename, footer_lines)
+            sent_via_webhook = await self.send_via_webhook(
+                channel=channel,
+                content=summary_content,
+                username=webhook_username,
+                avatar_url=avatar_url,
+                prompt_name=current_prompt_name,
+                file_bytes=attachment_bytes,
+                filename=attachment_filename,
+            )
+            if not sent_via_webhook:
+                out_file = discord.File(io.BytesIO(attachment_bytes), filename=attachment_filename)
+                reply_fn = getattr(reply_message, "reply", None) if reply_message is not None else None
+                if callable(reply_fn):
+                    try:
+                        await reply_fn(content=summary_content, file=out_file, mention_author=False)
+                    except Exception as reply_err:
+                        print(f"Could not reply with text attachment; falling back to channel.send: {reply_err}")
+                        await channel.send(
+                            content=summary_content,
+                            file=discord.File(io.BytesIO(attachment_bytes), filename=attachment_filename),
+                        )
+                else:
+                    await channel.send(content=summary_content, file=out_file)
+            if status_msg:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+            return
 
         sent_via_webhook = await self.send_via_webhook(
             channel=channel,
@@ -3964,6 +4117,7 @@ class LLMBot(commands.Bot):
                     allow_image_generation=True,
                     allow_audio=True,
                     allow_video=(self.video_processing_mode != VIDEO_MODE_OFF),
+                    configured_video_mode=self.video_processing_mode,
                     decision_model=self.gemini_decision_model,
                     fallback_model=self.gemini_fallback_model,
                     active_provider=self.llm_provider,
@@ -4152,6 +4306,7 @@ class LLMBot(commands.Bot):
 
                 effective_video_mode = self.video_processing_mode
                 budget_downgraded = False
+                decision_downgraded = False
                 used_cached_media = False
 
                 # Pre-flight anti-abuse checks BEFORE downloading/uploading any audio or video
@@ -4187,6 +4342,11 @@ class LLMBot(commands.Bot):
                     if should_process_video and budget["is_warning"] and effective_video_mode == VIDEO_MODE_AGENTIC:
                         effective_video_mode = VIDEO_MODE_AUDIO_ONLY
                         budget_downgraded = True
+                    if should_process_video and routing_decision is not None:
+                        effective_video_mode, decision_downgraded = resolve_downgraded_video_mode(
+                            effective_video_mode,
+                            getattr(routing_decision, "suggested_video_mode", None),
+                        )
                     if message.author.id in self._active_media_users:
                         await status_msg.edit(
                             content="⏳ You already have an active audio/video request in progress. Please wait for it to finish."
@@ -4261,8 +4421,13 @@ class LLMBot(commands.Bot):
                                 mode_note = "audio-only"
                             else:
                                 mode_note = "agentic"
+                            qualifiers: List[str] = []
                             if budget_downgraded:
-                                mode_note += " (budget saver)"
+                                qualifiers.append("budget saver")
+                            if decision_downgraded:
+                                qualifiers.append("auto-downgraded")
+                            if qualifiers:
+                                mode_note += f" ({', '.join(qualifiers)})"
                             await status_msg.edit(content=f"🎬 **Processing video ({mode_note})...** Checking duration and preparing media.")
                         else:
                             await status_msg.edit(content="🎧 **Processing audio...** Checking duration and preparing clip.")
@@ -4578,6 +4743,7 @@ class LLMBot(commands.Bot):
                             routing_decision=routing_decision,
                             fallback_info=resp_metadata["agentic_fallback_required"],
                             pending_gemini_files=pending_files,
+                            reply_message=message,
                         )
                         handed_off_to_view = True
                         prompt_text = llm_response or "⚠️ Agentic Video Mode is unavailable for this request."
@@ -4602,6 +4768,8 @@ class LLMBot(commands.Bot):
                         videos=videos,
                         budget_downgraded=budget_downgraded,
                         used_cached_media=used_cached_media,
+                        decision_downgraded=decision_downgraded,
+                        reply_message=message,
                     )
                 finally:
                     if media_guard_active:
@@ -4767,13 +4935,17 @@ async def info_command(interaction: discord.Interaction):
         dec_ws = info.get("decision_web_search")
         dec_img = info.get("decision_image_processing")
         dec_vid = info.get("decision_video_processing")
+        dec_vid_mode = info.get("decision_video_mode")
         dec_aud = info.get("decision_audio_processing")
         if dec_ws is not None or dec_img is not None or dec_vid is not None or dec_aud is not None:
             ws_label = "Yes" if dec_ws else "No"
             img_label = "Yes" if dec_img else "No"
             routing_str = f"Search: **{ws_label}** | Images: **{img_label}**"
             if dec_vid is not None:
-                routing_str += f" | Video: **{'Yes' if dec_vid else 'No'}**"
+                if dec_vid and dec_vid_mode:
+                    routing_str += f" | Video: **Yes** (`{dec_vid_mode}`)"
+                else:
+                    routing_str += f" | Video: **{'Yes' if dec_vid else 'No'}**"
             if dec_aud is not None:
                 routing_str += f" | Audio: **{'Yes' if dec_aud else 'No'}**"
             embed.add_field(name="🧭 Decision Routing", value=routing_str, inline=True)
@@ -4782,6 +4954,10 @@ async def info_command(interaction: discord.Interaction):
             embed.add_field(name="🛡️ Fallback Model", value=f"`{fb_model}`", inline=True)
             embed.add_field(name="🔄 Fallback Used", value=fallback_used_str, inline=True)
             embed.add_field(name="⏱️ Timeout", value=f"Primary TTFT: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
+
+        long_thresh = getattr(bot, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD)
+        long_file_str = f"Attach `.txt` if `>{long_thresh:,}` chars" if long_thresh > 0 else "Disabled (split messages)"
+        embed.add_field(name="📄 Long Output File", value=long_file_str, inline=True)
 
         img_role_str = bot._get_image_role_display(getattr(interaction, "guild", None))
         embed.add_field(
@@ -4827,6 +5003,10 @@ async def info_command(interaction: discord.Interaction):
             embed.add_field(name="🛡️ Fallback Model", value=f"`{bot.gemini_fallback_model}`", inline=True)
             embed.add_field(name="🔄 Fallback Used", value="*N/A (No responses yet)*", inline=True)
             embed.add_field(name="⏱️ Timeout", value=f"Primary TTFT: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
+
+        long_thresh = getattr(bot, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD)
+        long_file_str = f"Attach `.txt` if `>{long_thresh:,}` chars" if long_thresh > 0 else "Disabled (split messages)"
+        embed.add_field(name="📄 Long Output File", value=long_file_str, inline=True)
 
         img_role_str = bot._get_image_role_display(getattr(interaction, "guild", None))
         embed.add_field(
@@ -5945,9 +6125,82 @@ async def video_cache_command(interaction: discord.Interaction, clear: bool = Fa
     )
 
 
+@app_commands.command(name="longoutput", description="View or set the character threshold for attaching long replies as a .txt file (Admin only).")
+@app_commands.describe(threshold="Character count above which replies attach as a .txt file (500 - 20000; 0 disables).")
+@app_commands.default_permissions(administrator=True)
+async def long_output_command(interaction: discord.Interaction, threshold: Optional[int] = None):
+    if interaction.guild and not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ You do not have permission to use this command (Administrator required).", ephemeral=True)
+        return
+
+    bot = interaction.client
+    if threshold is None:
+        curr = getattr(bot, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD)
+        if curr > 0:
+            await interaction.response.send_message(
+                f"Current long-output attachment threshold: **`>{curr:,}` characters** (attaches full output as a `.txt` file).\n"
+                f"-# Pass `threshold:0` to disable file attachments and split replies into multiple messages instead.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                "Long-output `.txt` file attachments are currently **disabled** (`0`). Long replies are split across multiple messages.",
+                ephemeral=True,
+            )
+        return
+
+    if threshold != 0 and (threshold < 500 or threshold > 20000):
+        await interaction.response.send_message(
+            "❌ `threshold` must be `0` (to disable) or between `500` and `20000` characters.",
+            ephemeral=True,
+        )
+        return
+
+    bot.long_response_file_threshold = threshold
+    bot.save_settings()
+    if threshold == 0:
+        await interaction.response.send_message(
+            "✅ Long-output `.txt` file attachments **disabled**. Replies over 2,000 characters will be split across messages.",
+            ephemeral=True,
+        )
+    else:
+        await interaction.response.send_message(
+            f"✅ Replies exceeding **`{threshold:,}` characters** will now be attached as a `.txt` file with a short inline preview.",
+            ephemeral=True,
+        )
+
+
+@app_commands.command(name="settings", description="Opens an interactive settings menu to view and configure bot options.")
+@app_commands.describe(category="Optional settings tab to open directly.")
+@app_commands.choices(category=[
+    app_commands.Choice(name=label, value=value)
+    for label, value in SETTINGS_CATEGORY_CHOICES
+])
+async def settings_command(
+    interaction: discord.Interaction,
+    category: Optional[app_commands.Choice[str]] = None,
+):
+    bot = interaction.client
+    raw_cat = category.value if hasattr(category, "value") else category
+    menu = SettingsMenuView(
+        bot=bot,
+        owner_id=getattr(getattr(interaction, "user", None), "id", 0),
+        guild=getattr(interaction, "guild", None),
+        initial_category=normalize_settings_category(raw_cat),
+        is_admin=is_interaction_admin(interaction),
+        origin_interaction=interaction,
+        popular_models=POPULAR_GEMINI_MODELS,
+        popular_image_models=POPULAR_GEMINI_IMAGE_MODELS,
+        popular_video_models=POPULAR_GEMINI_VIDEO_MODELS,
+    )
+    embed, view = menu.render()
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
 @app_commands.command(name="help", description="Shows the list of available commands.")
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(title="Bot Commands", description="Here are the available slash commands:", color=discord.Color.green())
+    embed.add_field(name="/settings [category]", value="Opens an interactive settings menu (dropdowns, role pickers, buttons & modals) to browse and configure bot options.", inline=False)
     embed.add_field(name="/provider [LM Studio|Gemini]", value="Switches the active LLM provider (Admin only). Alias: `/source`.", inline=False)
     embed.add_field(name="/model [name]", value="Changes the active model name (Admin only).", inline=False)
     embed.add_field(name="/decisionmodel [name]", value=f"Changes the Gemini decision routing model (Admin only). Default: `{DEFAULT_DECISION_MODEL}`.", inline=False)
@@ -5957,10 +6210,10 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="/imagelimit [0-100]", value="Sets the per-user daily image generation limit (Admin only). Failed attempts don't count.", inline=False)
     embed.add_field(name="/imagethinking [minimal|medium|high]", value="Sets the thinking level for image generation (Admin only). Default: `minimal`.", inline=False)
     embed.add_field(name="/imagine [prompt] [transparent] [image] [image2]", value="Generates, edits, or combines images (1K max, optional transparent PNG, up to 2 input images).", inline=False)
-    embed.add_field(name="/videomode, /videomodel, /videoduration, /videocache", value="Admin controls for video mode (`agentic` / `audio_only` / `transcript_only` / `off`), dedicated media model, max durations (clipping supported), and summary cache.", inline=False)
+    embed.add_field(name="/videomode, /videomodel, /videoduration, /videocache", value="Admin controls for video mode (`agentic` / `audio_only` / `transcript_only` / `off`; decision model may auto-downgrade), dedicated media model, max durations (clipping supported), and summary cache.", inline=False)
     embed.add_field(name="/videolimit, /videorole, /budget", value="Admin controls for daily A/V quotas & cooldown, optional role restriction, and daily/monthly USD spend circuit breakers.", inline=False)
-    embed.add_field(name="/timeout [seconds] [fallback_seconds]", value="Sets the primary TTFT and optional fallback Gemini timeouts in seconds (Admin only).", inline=False)
-    embed.add_field(name="/fallbacktimeout [seconds]", value="Sets the fallback Gemini model timeout in seconds (Admin only).", inline=False)
+    embed.add_field(name="/longoutput [chars]", value="Sets character threshold for attaching long replies as `.txt` files (Admin only; default `2000`, `0` disables).", inline=False)
+    embed.add_field(name="/timeout, /fallbacktimeout", value="Sets primary TTFT and fallback Gemini timeouts in seconds (Admin only).", inline=False)
     embed.add_field(name="/temp [0.0 - 2.0]", value="Sets the model temperature between 0.0 and 2.0 (Admin only). Default is 0.7.", inline=False)
     embed.add_field(name="/setprompt [name|custom]", value="Sets the bot's system prompt. This disables random mode.", inline=False)
     embed.add_field(name="/info", value="Displays details about the last response generated and active configuration.", inline=False)
@@ -5968,8 +6221,7 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="/random [True|False]", value="Toggles using a random prompt for each reply.", inline=False)
     embed.add_field(name="/think [True|False]", value="Toggles whether the bot shows its thought process (LM Studio only).", inline=False)
     embed.add_field(name="/grounding [mode]", value="Sets web grounding mode: Google Built-in, Bot Web Search (DuckDuckGo + Jina), or Off.", inline=False)
-    embed.add_field(name="/listprompts", value="Lists all available preset prompts.", inline=False)
-    embed.add_field(name="/reloadprompts", value="Reloads system prompts and profile pictures from prompts.json.", inline=False)
+    embed.add_field(name="/listprompts, /reloadprompts", value="Lists preset prompts or reloads prompts and profile pictures from prompts.json.", inline=False)
     embed.add_field(name="/clearhistory", value="Clears the conversation history for this channel.", inline=False)
     embed.add_field(name="/help", value="Shows this help message.", inline=False)
     embed.add_field(name="Mention the bot (@BotName)", value="Ask a question, share images/audio/video/YouTube clips, or ask to generate/edit an image.", inline=False)
@@ -5993,6 +6245,7 @@ async def clear_history(interaction: discord.Interaction):
 
 async def setup(bot: commands.Bot):
     """Adds the slash commands to the bot's command tree."""
+    bot.tree.add_command(settings_command)
     bot.tree.add_command(provider_command)
     bot.tree.add_command(source_command)
     bot.tree.add_command(model_command)
@@ -6010,6 +6263,7 @@ async def setup(bot: commands.Bot):
     bot.tree.add_command(video_role_command)
     bot.tree.add_command(budget_command)
     bot.tree.add_command(video_cache_command)
+    bot.tree.add_command(long_output_command)
     bot.tree.add_command(timeout_command)
     bot.tree.add_command(fallback_timeout_command)
     bot.tree.add_command(temp_command)

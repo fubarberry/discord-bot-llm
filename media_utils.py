@@ -136,6 +136,42 @@ def format_video_mode(mode: Any) -> str:
     return "Off (Disabled)"
 
 
+_VIDEO_MODE_RANK: Dict[str, int] = {
+    VIDEO_MODE_OFF: 0,
+    VIDEO_MODE_TRANSCRIPT_ONLY: 1,
+    VIDEO_MODE_AUDIO_ONLY: 2,
+    VIDEO_MODE_AGENTIC: 3,
+}
+
+
+def resolve_downgraded_video_mode(
+    current_mode: str,
+    suggested_mode: Optional[str],
+) -> Tuple[str, bool]:
+    """
+    Applies a downgrade-only video mode suggestion (agentic -> audio_only/transcript_only,
+    or audio_only -> transcript_only). Never upgrades past current_mode and never switches to off.
+    Returns (effective_mode, was_downgraded).
+    """
+    current = normalize_video_mode(current_mode)
+    if current == VIDEO_MODE_OFF or not isinstance(suggested_mode, str) or not suggested_mode.strip():
+        return current, False
+
+    cleaned = suggested_mode.strip().lower().replace("-", "_").replace(" ", "_")
+    if cleaned in ("agentic", "default", "full", "smart", "auto"):
+        suggested = VIDEO_MODE_AGENTIC
+    elif cleaned in ("audio_only", "audioonly", "audio", "sound_only", "sound"):
+        suggested = VIDEO_MODE_AUDIO_ONLY
+    elif cleaned in ("transcript_only", "transcriptonly", "transcript", "text", "captions"):
+        suggested = VIDEO_MODE_TRANSCRIPT_ONLY
+    else:
+        return current, False
+
+    if _VIDEO_MODE_RANK[suggested] < _VIDEO_MODE_RANK[current]:
+        return suggested, True
+    return current, False
+
+
 def format_duration(seconds: Optional[float]) -> str:
     """Formats a duration in seconds as M:SS or H:MM:SS."""
     if seconds is None:
