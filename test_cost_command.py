@@ -427,6 +427,11 @@ class TestUsageExtractionAndCostMath(unittest.TestCase):
         ])
         self.assertAlmostEqual(g4_summary["grounding"]["google_cost"], 0.042, places=6)
         self.assertEqual(g4_summary["grounding"]["google_units"], 3)
+        self.assertAlmostEqual(
+            g4_summary["total_cost_without_grounding"],
+            g4_summary["total_cost"] - 0.042,
+            places=9,
+        )
 
         # Gemini 2.5: per_prompt ($0.035 regardless of query count)
         g25_summary = pricing.summarize_request_cost([
@@ -442,6 +447,11 @@ class TestUsageExtractionAndCostMath(unittest.TestCase):
         ])
         self.assertAlmostEqual(g25_summary["grounding"]["google_cost"], 0.035, places=6)
         self.assertEqual(g25_summary["grounding"]["google_units"], 1)
+        self.assertAlmostEqual(
+            g25_summary["total_cost_without_grounding"],
+            g25_summary["total_cost"] - 0.035,
+            places=9,
+        )
 
         # Bot Web Search: multi-step LLM tokens summed with zero DDG fee & no double-counting
         ws_summary = pricing.summarize_request_cost([
@@ -477,6 +487,7 @@ class TestUsageExtractionAndCostMath(unittest.TestCase):
         self.assertAlmostEqual(ws_summary["grounding"]["search_agent_cost"], sa_cost, places=9)
         self.assertAlmostEqual(ws_summary["grounding"]["google_cost"], 0.0, places=9)
         self.assertAlmostEqual(ws_summary["total_cost"], dec_cost + sa_cost + resp_cost, places=9)
+        self.assertAlmostEqual(ws_summary["total_cost_without_grounding"], ws_summary["total_cost"], places=9)
 
     def test_lmstudio_plus_gemini_decision(self):
         summary = pricing.summarize_request_cost([
@@ -863,6 +874,7 @@ class TestCostSlashCommandAndEmbeds(unittest.IsolatedAsyncioTestCase):
                 input_image_count=1,
             ),
         ]
+        summary = pricing.summarize_request_cost(api_calls)
         info = {
             "provider": "GEMINI",
             "model": "gemini-4-hydrogen",
@@ -870,10 +882,19 @@ class TestCostSlashCommandAndEmbeds(unittest.IsolatedAsyncioTestCase):
             "grounding_resolved_mode": "google",
             "decision_used": True,
             "api_calls": api_calls,
-            "cost_summary": pricing.summarize_request_cost(api_calls),
+            "cost_summary": summary,
         }
         embed = bot_module.build_cost_embed(info)
         fields = self._field_map(embed)
+        self.assertIn(
+            f"Estimated Total (with grounding): {pricing.format_usd(summary['total_cost'])}",
+            embed.description,
+        )
+        self.assertIn(
+            f"Estimated Total (without grounding): {pricing.format_usd(summary['total_cost_without_grounding'])}",
+            embed.description,
+        )
+        self.assertIn("free grounding quota", embed.description)
         self.assertEqual(len(embed.fields), 5)
         for val in fields.values():
             self.assertLessEqual(len(val), 1024)
@@ -922,6 +943,8 @@ class TestCostSlashCommandAndEmbeds(unittest.IsolatedAsyncioTestCase):
             "cost_summary": pricing.summarize_request_cost(edit_calls),
         })
         ef = self._field_map(edit_embed)
+        self.assertIn("Estimated Total:", edit_embed.description)
+        self.assertNotIn("Estimated Total (without grounding):", edit_embed.description)
         self.assertIn("Image Edit", edit_embed.description)
         self.assertIn("gemini-decision-1", ef["🧭 Decision Model"])
         self.assertIn("transparent PNG", ef["🎨 Image Generation"])
@@ -949,6 +972,8 @@ class TestCostSlashCommandAndEmbeds(unittest.IsolatedAsyncioTestCase):
             "cost_summary": pricing.summarize_request_cost(imagine_calls),
         })
         imf = self._field_map(imagine_embed)
+        self.assertIn("Estimated Total:", imagine_embed.description)
+        self.assertNotIn("Estimated Total (without grounding):", imagine_embed.description)
         self.assertIn("`/imagine`", imf["🧭 Decision Model"])
         self.assertIn("*(est.)*", imf["🎨 Image Generation"])
 

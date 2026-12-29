@@ -2691,17 +2691,30 @@ def build_cost_embed(info: Optional[Dict[str, Any]]) -> discord.Embed:
     if info.get("fallback_used"):
         model_str += " *(fallback)*"
 
-    total_str = format_usd(summary["total_cost"])
-    if summary.get("has_estimates"):
-        total_str += " *(est.)*"
-    if summary.get("is_local_only"):
-        total_str += " (local)"
+    total_no_gnd = summary.get("total_cost_without_grounding")
+    if total_no_gnd is None:
+        total_no_gnd = max(0.0, summary["total_cost"] - summary["grounding"].get("google_cost", 0.0))
 
-    desc_lines = [
-        f"**Estimated Total: {total_str}**",
+    total_suffix = ""
+    if summary.get("has_estimates"):
+        total_suffix += " *(est.)*"
+    if summary.get("is_local_only"):
+        total_suffix += " (local)"
+
+    total_str = f"{format_usd(summary['total_cost'])}{total_suffix}"
+    total_no_gnd_str = f"{format_usd(total_no_gnd)}{total_suffix}"
+
+    if summary["grounding"].get("google_used"):
+        desc_lines = [
+            f"**Estimated Total (with grounding): {total_str}**",
+            f"**Estimated Total (without grounding): {total_no_gnd_str}** *(if within free grounding quota)*",
+        ]
+    else:
+        desc_lines = [f"**Estimated Total: {total_str}**"]
+    desc_lines.extend([
         f"Request: **{req_kind}** • Model: {model_str}",
         f"Total Tokens: `{summary['total_tokens']:,}`",
-    ]
+    ])
     if summary.get("unknown_models"):
         unknown_list = ", ".join(f"`{m}`" for m in summary["unknown_models"])
         desc_lines.append(f"⚠️ Unknown pricing rate for {unknown_list} — total is partial.")

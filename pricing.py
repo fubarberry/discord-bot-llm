@@ -1069,11 +1069,13 @@ def summarize_request_cost(
     output_summary["total_cost"] = output_summary["text_cost"] + output_summary["thoughts_cost"]
 
     grounding_summary["total_cost"] = grounding_summary["google_cost"] + grounding_summary["search_agent_cost"]
+    total_cost_without_grounding = max(0.0, total_cost - grounding_summary["google_cost"])
 
     is_local_only = bool(detailed_calls) and all(c["is_local"] for c in detailed_calls)
 
     return {
         "total_cost": total_cost,
+        "total_cost_without_grounding": total_cost_without_grounding,
         "total_input_tokens": total_input_tokens,
         "total_output_tokens": total_output_tokens,
         "total_thoughts_tokens": total_thoughts_tokens,
