@@ -74,6 +74,7 @@ from media_utils import (
     build_media_dedup_key,
     probe_local_media_duration,
     probe_youtube_metadata,
+    format_youtube_public_metadata,
     probe_hls_playlist,
     download_fmp4_hls_bytes,
     resolve_bluesky_blob_url,
@@ -531,6 +532,113 @@ def _is_cacheable_media_response(text: Optional[str]) -> bool:
     if re.search(r"\bprocess_media\b", stripped, re.IGNORECASE):
         return False
     return True
+
+
+def _is_youtube_access_or_restriction_error(
+    llm_response: Optional[str],
+    is_age_restricted: bool = False,
+) -> bool:
+    """
+    Returns True if a Gemini response indicates a YouTube video was blocked/inaccessible
+    (safety/policy filter, age restriction, private/unlisted rejection, or missing candidate).
+    Explicitly returns False for transient, quota, timeout, auth, and mode-rejection errors.
+    """
+    if not llm_response or not isinstance(llm_response, str):
+        return False
+    stripped = llm_response.strip()
+    if not stripped.startswith("⚠️"):
+        return False
+    for non_access_marker in (
+        "Rate Limit",
+        "Quota",
+        "Overloaded",
+        "Timeout",
+        "Invalid Key",
+        "Model Not Found",
+        "Configuration Error",
+        "Audio-Only Video Error",
+        "Transcript-Only Video Error",
+    ):
+        if non_access_marker in stripped:
+            return False
+    if any(m in stripped for m in ("Finish reason:", "Block reason:", "No candidate responses")):
+        return True
+    if "Gemini API Error" in stripped:
+        if is_age_restricted:
+            return True
+        lowered = stripped.lower()
+        return any(
+            k in lowered
+            for k in (
+                "403",
+                "permission_denied",
+                "failed_precondition",
+                "400",
+                "invalid_argument",
+                "cannot access",
+                "unable to access",
+                "unavailable",
+                "restricted",
+                "private",
+                "age",
+                "sign in",
+                "login",
+                "blocked",
+                "prohibited",
+            )
+        )
+    return False
+
+
+def _build_youtube_metadata_fallback_prompt(
+    base_prompt: str,
+    metadata_text: str,
+    reason: str,
+    youtube_url: str,
+) -> str:
+    """Builds a grounded text-only prompt summarizing or giving content warnings from public YouTube metadata."""
+    reason_labels = {
+        "unlisted": "the video is unlisted (Gemini only processes public YouTube videos directly)",
+        "age_restricted": "the video is age-restricted and requires sign-in on YouTube",
+        "sign_in_required": "the video requires signing in on YouTube",
+        "restricted": "Gemini could not access or process the video stream directly due to access or content restrictions",
+    }
+    reason_desc = reason_labels.get(reason, reason_labels["restricted"])
+    user_req = (base_prompt or "").strip()
+    task_line = (
+        f"User request:\n{user_req}"
+        if user_req
+        else (
+            "The user shared this video without a specific question. Provide a brief summary and "
+            "highlight any potential content warnings or notable themes."
+        )
+    )
+    return (
+        f"Note: The actual YouTube video frames and audio could not be watched because {reason_desc}.\n"
+        f"Video URL: {youtube_url}\n\n"
+        f"[Public YouTube Video Metadata]\n{metadata_text}\n\n"
+        f"{task_line}\n\n"
+        "Instructions: Respond strictly from the public metadata above (and any web context if provided). "
+        "Do NOT invent, guess, or fabricate unseen scenes, quotes, or timestamps from inside the video. "
+        "If the user asked for a summary or whether it is safe to watch, give a concise summary/content-warning "
+        "heads-up based solely on the title, channel, rating, tags, and description."
+    )
+
+
+def _format_youtube_metadata_fallback_footer(reason: str, has_api_key: bool) -> str:
+    """Returns a concise subtext footer noting that a reply used public YouTube metadata only."""
+    if reason == "unlisted":
+        why = "unlisted video"
+    elif reason == "age_restricted":
+        why = "age-restricted / sign-in-gated video"
+    elif reason == "sign_in_required":
+        why = "sign-in-gated video"
+    else:
+        why = "video playback/access restriction"
+    footer = f"-# ℹ️ Based on public YouTube metadata only ({why}) — video playback was not processed and no video quota was used."
+    if not has_api_key:
+        footer += " Tip: Add a free YouTube Data API v3 key in `/settings` → **Video & Audio** for richer metadata."
+    return footer
 
 
 def _classify_embed_video(embed: Any) -> Tuple[Optional[str], Optional[str]]:
@@ -1892,6 +2000,10 @@ class LLMBot(commands.Bot):
         self.video_role_name: Optional[str] = (
             str(raw_vid_role_name).strip() if raw_vid_role_name and str(raw_vid_role_name).strip() else None
         )
+        raw_yt_key = self.settings.get("youtube_api_key")
+        self.youtube_api_key: str = (
+            raw_yt_key.strip() if isinstance(raw_yt_key, str) and raw_yt_key.strip() else ""
+        )
         try:
             self.video_cooldown_seconds = max(
                 0,
@@ -2363,6 +2475,7 @@ class LLMBot(commands.Bot):
             "gemini_video_model": self.gemini_video_model,
             "video_role_id": self.video_role_id,
             "video_role_name": self.video_role_name,
+            "youtube_api_key": self.youtube_api_key,
             "video_cooldown_seconds": self.video_cooldown_seconds,
             "daily_budget_usd": self.daily_budget_usd,
             "monthly_budget_usd": self.monthly_budget_usd,
@@ -2380,6 +2493,22 @@ class LLMBot(commands.Bot):
             print("Settings saved to settings.json")
         except Exception as e:
             print(f"Error saving settings: {e}")
+
+    def get_youtube_api_key(self) -> str:
+        """Returns the configured YouTube Data API v3 key (settings.json first, then YOUTUBE_API_KEY env var)."""
+        raw_settings_key = getattr(self, "youtube_api_key", "")
+        if isinstance(raw_settings_key, str) and raw_settings_key.strip():
+            return raw_settings_key.strip()
+        return os.getenv("YOUTUBE_API_KEY", "").strip()
+
+    def get_youtube_api_key_source(self) -> Optional[str]:
+        """Returns 'settings', 'env', or None without exposing the raw API key."""
+        raw_settings_key = getattr(self, "youtube_api_key", "")
+        if isinstance(raw_settings_key, str) and raw_settings_key.strip():
+            return "settings"
+        if os.getenv("YOUTUBE_API_KEY", "").strip():
+            return "env"
+        return None
 
     def _get_today_date_str(self) -> str:
         """Returns today's local date string (YYYY-MM-DD) for daily image quota tracking."""
@@ -2852,6 +2981,7 @@ class LLMBot(commands.Bot):
         effective_video_mode: str,
         extra_curr_embeds: Optional[List[Any]] = None,
         prompt_text: str = "",
+        metadata_fallbacks: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str], Optional[str]]:
         """
         Extracts and strictly validates audio and video inputs BEFORE calling Gemini.
@@ -3026,10 +3156,69 @@ class LLMBot(commands.Bot):
                     if not yt_id or yt_id in seen_yt_ids:
                         continue
                     seen_yt_ids.add(yt_id)
-                    meta = await probe_youtube_metadata(canon_url)
-                    if meta.get("is_private_or_unavailable"):
+                    yt_key = self.get_youtube_api_key()
+                    meta = (
+                        await probe_youtube_metadata(canon_url, api_key=yt_key)
+                        if yt_key
+                        else await probe_youtube_metadata(canon_url)
+                    )
+                    if meta.get("is_unlisted") and not meta.get("is_private_or_unavailable"):
+                        meta_text = format_youtube_public_metadata(meta)
+                        if metadata_fallbacks is not None and meta_text:
+                            metadata_fallbacks.append({
+                                "meta": meta,
+                                "reason": "unlisted",
+                                "metadata_text": meta_text,
+                                "url": canon_url,
+                                "source_url": raw_yt,
+                            })
+                            break
                         return await _fail(
-                            f"⚠️ **YouTube Video Unavailable**: That video appears to be private, deleted, or unavailable."
+                            "🔒 **Unlisted YouTube Video**: Gemini can only process public YouTube videos directly (not private or unlisted videos)."
+                        )
+                    if meta.get("is_private_or_unavailable"):
+                        u_reason = str(meta.get("unavailable_reason") or "").lower()
+                        meta_text = format_youtube_public_metadata(meta)
+                        if u_reason in ("age_restricted", "sign_in_required") and metadata_fallbacks is not None and meta_text:
+                            metadata_fallbacks.append({
+                                "meta": meta,
+                                "reason": u_reason,
+                                "metadata_text": meta_text,
+                                "url": canon_url,
+                                "source_url": raw_yt,
+                            })
+                            break
+                        if u_reason == "age_restricted":
+                            tip = (
+                                " Add a free YouTube Data API v3 key in `/settings` → **Video & Audio** "
+                                "(or `youtube_api_key` in `settings.json`) to read public metadata and attempt "
+                                "processing or generate a metadata-based content warning."
+                                if not yt_key
+                                else ""
+                            )
+                            return await _fail(
+                                f"🔞 **Age-Restricted YouTube Video**: YouTube requires signing in to confirm age for this video.{tip}"
+                            )
+                        if u_reason == "bot_check":
+                            return await _fail(
+                                "🤖 **YouTube Bot Check**: YouTube asked to sign in to confirm the bot isn't automated. "
+                                "Add a free YouTube Data API v3 key in `/settings` → **Video & Audio** "
+                                "(or `youtube_api_key` in `settings.json`) to avoid YouTube HTML bot checks."
+                            )
+                        if u_reason == "sign_in_required":
+                            raw_err = str(meta.get("error") or "").strip()
+                            reason_detail = f" ({raw_err})" if raw_err else ""
+                            tip = (
+                                " Add a free YouTube Data API v3 key in `/settings` → **Video & Audio** "
+                                "(or `youtube_api_key` in `settings.json`) for public metadata fallback."
+                                if not yt_key
+                                else ""
+                            )
+                            return await _fail(
+                                f"🔒 **Sign-In Required**: YouTube requires signing in to view this video{reason_detail}.{tip}"
+                            )
+                        return await _fail(
+                            "⚠️ **YouTube Video Unavailable**: That video appears to be private, deleted, or unavailable."
                         )
                     if meta.get("is_live"):
                         return await _fail(
@@ -3061,6 +3250,7 @@ class LLMBot(commands.Bot):
                         "duration_seconds": float(dur_sec),
                         "max_duration_seconds": self.video_external_max_duration,
                         "dedup_key": build_media_dedup_key("video", youtube_id=yt_id),
+                        "youtube_meta": meta,
                     }
                     if clip is not None:
                         vid_entry["clip_start_seconds"] = clip[0]
@@ -4692,6 +4882,8 @@ class LLMBot(commands.Bot):
                 images: List[Dict[str, Any]] = []
                 audio: List[Dict[str, Any]] = []
                 videos: List[Dict[str, Any]] = []
+                yt_metadata_fallbacks: List[Dict[str, Any]] = []
+                metadata_fallback_info: Optional[Dict[str, Any]] = None
                 ref_images: List[Dict[str, Any]] = []
                 temp_gemini_files: List[str] = []
                 handed_off_to_view = False
@@ -4734,10 +4926,20 @@ class LLMBot(commands.Bot):
                             effective_video_mode=effective_video_mode,
                             extra_curr_embeds=extra_curr_embeds,
                             prompt_text=raw_prompt,
+                            metadata_fallbacks=yt_metadata_fallbacks,
                         )
                         if media_err:
                             await status_msg.edit(content=media_err)
                             return
+
+                        if not videos and yt_metadata_fallbacks:
+                            metadata_fallback_info = yt_metadata_fallbacks[0]
+                            remaining = [
+                                w for w in prompt.split()
+                                if not is_youtube_url(re.sub(r'[.,;:!?)]+$', '', w))
+                            ]
+                            if not remaining:
+                                prompt = ""
 
                         if videos:
                             extracted_vid_urls = {
@@ -4917,6 +5119,14 @@ class LLMBot(commands.Bot):
 
                     prompt = "\n\n".join(prompt_parts)
 
+                    if metadata_fallback_info is not None:
+                        prompt = _build_youtube_metadata_fallback_prompt(
+                            base_prompt=prompt,
+                            metadata_text=metadata_fallback_info["metadata_text"],
+                            reason=metadata_fallback_info["reason"],
+                            youtube_url=metadata_fallback_info["url"],
+                        )
+
                     if not prompt and not images and not audio and not videos:
                         if self.video_processing_mode == VIDEO_MODE_OFF and (
                             curr_media_info.get("has_video_media") or ref_media_info.get("has_video_media")
@@ -4949,6 +5159,8 @@ class LLMBot(commands.Bot):
                         else:
                             mode_label = "agentic"
                         await status_msg.edit(content=f"🎬 **Analyzing video ({mode_label})...** Please hold on, video processing can take a bit longer.")
+                    elif metadata_fallback_info is not None:
+                        await status_msg.edit(content="📝 **Video restricted — summarizing from public YouTube metadata...**")
                     elif audio:
                         aud_text = "audio clip" if len(audio) == 1 else f"{len(audio)} audio clips"
                         await status_msg.edit(content=f"🎧 **Analyzing {aud_text}...** Please hold on.")
@@ -5047,6 +5259,79 @@ class LLMBot(commands.Bot):
                             await status_msg.edit(content=prompt_text)
                         return
 
+                    finalize_videos = videos
+                    if (
+                        metadata_fallback_info is not None
+                        and isinstance(llm_response, str)
+                        and llm_response.strip()
+                        and not llm_response.strip().startswith("⚠️")
+                    ):
+                        llm_response = (
+                            llm_response.rstrip()
+                            + "\n\n"
+                            + _format_youtube_metadata_fallback_footer(
+                                metadata_fallback_info["reason"],
+                                bool(self.get_youtube_api_key()),
+                            )
+                        )
+                        finalize_videos = []
+                    elif videos:
+                        yt_vid = next(
+                            (
+                                v for v in videos
+                                if isinstance(v, dict)
+                                and v.get("is_youtube")
+                                and isinstance(v.get("youtube_meta"), dict)
+                            ),
+                            None,
+                        )
+                        if yt_vid is not None:
+                            yt_meta = yt_vid["youtube_meta"]
+                            is_age = bool(yt_meta.get("is_age_restricted"))
+                            if _is_youtube_access_or_restriction_error(llm_response, is_age_restricted=is_age):
+                                meta_text = format_youtube_public_metadata(yt_meta)
+                                if meta_text:
+                                    fb_reason = "age_restricted" if is_age else "restricted"
+                                    await status_msg.edit(
+                                        content="📝 **Video restricted by API — falling back to public YouTube metadata...**"
+                                    )
+                                    fb_prompt = _build_youtube_metadata_fallback_prompt(
+                                        base_prompt=prompt,
+                                        metadata_text=meta_text,
+                                        reason=fb_reason,
+                                        youtube_url=yt_vid.get("uri") or yt_meta.get("canonical_url") or "",
+                                    )
+                                    fb_kwargs: Dict[str, Any] = {
+                                        "thinking_enabled": self.thinking_enabled,
+                                        "history": history,
+                                        "grounding": self.grounding_mode,
+                                        "status_callback": update_status,
+                                        "provider": self.llm_provider,
+                                        "model": self.gemini_model if self.llm_provider == "GEMINI" else None,
+                                        "images": None,
+                                        "metadata": resp_metadata,
+                                        "temperature": self.temperature,
+                                        "fallback_model": self.gemini_fallback_model if self.llm_provider == "GEMINI" else None,
+                                        "timeout": self.gemini_timeout if self.llm_provider == "GEMINI" else None,
+                                        "fallback_timeout": self.gemini_fallback_timeout if self.llm_provider == "GEMINI" else None,
+                                        "routing_decision": routing_decision,
+                                    }
+                                    fb_resp = await get_llm_response(
+                                        fb_prompt,
+                                        current_system_prompt,
+                                        **fb_kwargs,
+                                    )
+                                    if isinstance(fb_resp, str) and fb_resp.strip() and not fb_resp.strip().startswith("⚠️"):
+                                        llm_response = (
+                                            fb_resp.rstrip()
+                                            + "\n\n"
+                                            + _format_youtube_metadata_fallback_footer(
+                                                fb_reason,
+                                                bool(self.get_youtube_api_key()),
+                                            )
+                                        )
+                                        finalize_videos = []
+
                     await self._finalize_and_deliver_response(
                         channel=message.channel,
                         author_id=message.author.id,
@@ -5059,7 +5344,7 @@ class LLMBot(commands.Bot):
                         current_prompt_name=current_prompt_name,
                         images=images,
                         audio=audio,
-                        videos=videos,
+                        videos=finalize_videos,
                         budget_downgraded=budget_downgraded,
                         used_cached_media=used_cached_media,
                         decision_downgraded=decision_downgraded,
@@ -5154,7 +5439,7 @@ def _format_video_audio_info(bot: Any, guild: Any) -> str:
         f"External: `{format_duration(bot.video_external_max_duration)}` | "
         f"Audio: `{format_duration(bot.audio_max_duration)}`\n"
         f"Role: {role_str} | Daily Limits — Video: `{bot.video_daily_limit}/user` | Audio: `{bot.audio_daily_limit}/user` | Cooldown: `{bot.video_cooldown_seconds}s`\n"
-        f"Cache: `{cache_cnt}` cached | Budget: {budget_str}"
+        f"Cache: `{cache_cnt}` cached | Budget: {budget_str} | YouTube API: {'✅' if bot.get_youtube_api_key() else '⚪'}"
     )
 
 

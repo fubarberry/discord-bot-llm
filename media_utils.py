@@ -10,6 +10,7 @@ Uses stdlib + optional aiohttp only (imports zero repository modules).
 
 import asyncio
 import hashlib
+import html as _html
 import io
 import json
 import math
@@ -987,6 +988,7 @@ def _extract_yt_player_response_json(html: str) -> Optional[Dict[str, Any]]:
 
 def _parse_youtube_html_metadata(html: str, result: Dict[str, Any]) -> Dict[str, Any]:
     """Populates a YouTube metadata result dict from watch page HTML."""
+    result["metadata_source"] = "html"
     player = _extract_yt_player_response_json(html)
     if isinstance(player, dict):
         playability = player.get("playabilityStatus") if isinstance(player.get("playabilityStatus"), dict) else {}
@@ -1017,6 +1019,29 @@ def _parse_youtube_html_metadata(html: str, result: Dict[str, Any]) -> Dict[str,
         )
         if not isinstance(micro, dict):
             micro = {}
+
+        author = video_details.get("author") or micro.get("ownerChannelName")
+        if isinstance(author, str) and author.strip():
+            result["channel_title"] = author.strip()
+
+        raw_desc = video_details.get("shortDescription")
+        if not (isinstance(raw_desc, str) and raw_desc.strip()):
+            micro_desc = micro.get("description")
+            if isinstance(micro_desc, dict):
+                raw_desc = micro_desc.get("simpleText")
+            elif isinstance(micro_desc, str):
+                raw_desc = micro_desc
+        if isinstance(raw_desc, str) and raw_desc.strip():
+            result["description"] = raw_desc.strip()[:2000]
+
+        raw_keywords = video_details.get("keywords")
+        if isinstance(raw_keywords, list):
+            result["tags"] = [str(k).strip() for k in raw_keywords if isinstance(k, str) and k.strip()][:15]
+
+        if micro.get("isUnlisted") is True:
+            result["privacy_status"] = "unlisted"
+            result["is_unlisted"] = True
+
         live_details = micro.get("liveBroadcastDetails") if isinstance(micro.get("liveBroadcastDetails"), dict) else {}
 
         is_live_flag = bool(video_details.get("isLive"))
@@ -1032,6 +1057,35 @@ def _parse_youtube_html_metadata(html: str, result: Dict[str, Any]) -> Dict[str,
 
         if status in ("LOGIN_REQUIRED", "ERROR", "UNPLAYABLE"):
             result["is_private_or_unavailable"] = True
+            reason_lower = reason.lower()
+            if status == "LOGIN_REQUIRED":
+                result["requires_sign_in"] = True
+                if (
+                    any(
+                        k in reason_lower
+                        for k in ("confirm your age", "age-restricted", "age restricted", "inappropriate for some users", "mature")
+                    )
+                    or "age" in reason_lower
+                ):
+                    result["is_age_restricted"] = True
+                    result["unavailable_reason"] = "age_restricted"
+                elif (
+                    "not a bot" in reason_lower
+                    or "confirm you're not a bot" in reason_lower
+                    or "confirm you\u2019re not a bot" in reason_lower
+                ):
+                    result["unavailable_reason"] = "bot_check"
+                elif "private" in reason_lower:
+                    result["unavailable_reason"] = "private"
+                else:
+                    result["unavailable_reason"] = "sign_in_required"
+            else:
+                if "private" in reason_lower:
+                    result["unavailable_reason"] = "private"
+                elif any(k in reason_lower for k in ("deleted", "removed", "no longer available", "unavailable")):
+                    result["unavailable_reason"] = "deleted"
+                else:
+                    result["unavailable_reason"] = "unavailable"
             if reason and not result.get("error"):
                 result["error"] = reason
 
@@ -1052,9 +1106,28 @@ def _parse_youtube_html_metadata(html: str, result: Dict[str, Any]) -> Dict[str,
                 result["duration_seconds"] = parsed_iso
 
     if not result.get("title"):
-        m_title = re.search(r'<meta[^>]+name=["\']title["\'][^>]+content=["\']([^"\']+)["\']', html, re.IGNORECASE)
-        if m_title:
-            result["title"] = m_title.group(1).strip()
+        for pat in (
+            r'<meta[^>]+name=["\']title["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+        ):
+            m_title = re.search(pat, html, re.IGNORECASE)
+            if m_title:
+                cand_title = _html.unescape(m_title.group(1)).strip()
+                if cand_title and cand_title.lower() not in ("youtube", "- youtube"):
+                    result["title"] = cand_title
+                    break
+
+    if not result.get("description"):
+        for pat in (
+            r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+        ):
+            m_desc = re.search(pat, html, re.IGNORECASE)
+            if m_desc:
+                cand_desc = _html.unescape(m_desc.group(1)).strip()
+                if cand_desc and "enjoy the videos and music you love" not in cand_desc.lower():
+                    result["description"] = cand_desc[:2000]
+                    break
 
     if not result["is_live"]:
         m_live = re.search(
@@ -1068,9 +1141,14 @@ def _parse_youtube_html_metadata(html: str, result: Dict[str, Any]) -> Dict[str,
     return result
 
 
-async def probe_youtube_metadata(url: str, timeout: float = 10.0) -> Dict[str, Any]:
+async def probe_youtube_metadata(
+    url: str,
+    timeout: float = 10.0,
+    api_key: Optional[str] = None,
+) -> Dict[str, Any]:
     """
-    Probes YouTube video metadata (title, duration_seconds, is_live, is_private_or_unavailable)
+    Probes YouTube video metadata (title, channel, description, tags, duration_seconds,
+    is_live, is_private_or_unavailable, is_age_restricted, is_unlisted, unavailable_reason)
     without downloading the video stream.
     """
     video_id = extract_youtube_video_id(url)
@@ -1079,9 +1157,18 @@ async def probe_youtube_metadata(url: str, timeout: float = 10.0) -> Dict[str, A
         "video_id": video_id,
         "canonical_url": canonical,
         "title": None,
+        "channel_title": None,
+        "description": None,
+        "tags": [],
         "duration_seconds": None,
+        "privacy_status": None,
         "is_live": False,
         "is_private_or_unavailable": False,
+        "is_age_restricted": False,
+        "is_unlisted": False,
+        "requires_sign_in": False,
+        "unavailable_reason": None,
+        "metadata_source": None,
         "error": None,
     }
     if not video_id or not canonical:
@@ -1092,11 +1179,11 @@ async def probe_youtube_metadata(url: str, timeout: float = 10.0) -> Dict[str, A
         result["error"] = "aiohttp is not installed."
         return result
 
-    yt_api_key = os.getenv("YOUTUBE_API_KEY", "").strip()
+    yt_api_key = (api_key.strip() if isinstance(api_key, str) else "") or os.getenv("YOUTUBE_API_KEY", "").strip()
     if yt_api_key:
         api_url = (
             "https://www.googleapis.com/youtube/v3/videos"
-            f"?part=contentDetails,snippet,liveStreamingDetails&id={video_id}&key={urllib.parse.quote(yt_api_key)}"
+            f"?part=contentDetails,snippet,liveStreamingDetails,status&id={video_id}&key={urllib.parse.quote(yt_api_key)}"
         )
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
@@ -1109,21 +1196,57 @@ async def probe_youtube_metadata(url: str, timeout: float = 10.0) -> Dict[str, A
                             snippet = item.get("snippet") or {}
                             details = item.get("contentDetails") or {}
                             live_info = item.get("liveStreamingDetails") or {}
-                            result["title"] = snippet.get("title")
+                            vid_status = item.get("status") or {}
+                            result["metadata_source"] = "youtube_api"
+                            raw_title = snippet.get("title")
+                            if isinstance(raw_title, str) and raw_title.strip():
+                                result["title"] = raw_title.strip()
+                            raw_ch = snippet.get("channelTitle")
+                            if isinstance(raw_ch, str) and raw_ch.strip():
+                                result["channel_title"] = raw_ch.strip()
+                            raw_desc = snippet.get("description")
+                            if isinstance(raw_desc, str) and raw_desc.strip():
+                                result["description"] = raw_desc.strip()[:2000]
+                            raw_tags = snippet.get("tags")
+                            if isinstance(raw_tags, list):
+                                result["tags"] = [str(t).strip() for t in raw_tags if isinstance(t, str) and t.strip()][:15]
                             dur = parse_iso8601_duration(details.get("duration"))
                             if dur is not None and dur > 0:
                                 result["duration_seconds"] = dur
+                            content_rating = details.get("contentRating")
+                            if isinstance(content_rating, dict) and content_rating.get("ytRating") == "ytAgeRestricted":
+                                result["is_age_restricted"] = True
+                                result["requires_sign_in"] = True
+                            privacy = str(vid_status.get("privacyStatus") or "").strip().lower()
+                            if privacy:
+                                result["privacy_status"] = privacy
+                            if privacy == "unlisted":
+                                result["is_unlisted"] = True
+                                result["unavailable_reason"] = "unlisted"
+                            elif privacy == "private":
+                                result["is_private_or_unavailable"] = True
+                                result["unavailable_reason"] = "private"
+                                result["error"] = "This video is private."
                             b_content = str(snippet.get("liveBroadcastContent") or "").lower()
                             if b_content in ("live", "upcoming"):
                                 result["is_live"] = True
                             elif live_info.get("actualStartTime") and not live_info.get("actualEndTime"):
                                 result["is_live"] = True
-                            if result["duration_seconds"] is not None or result["is_live"]:
+                            if (
+                                result["duration_seconds"] is not None
+                                or result["is_live"]
+                                or result["is_private_or_unavailable"]
+                                or result["is_unlisted"]
+                            ):
                                 return result
                         elif isinstance(items, list) and len(items) == 0:
+                            result["metadata_source"] = "youtube_api"
                             result["is_private_or_unavailable"] = True
+                            result["unavailable_reason"] = "private"
                             result["error"] = "Video is private, deleted, or unavailable."
                             return result
+                    else:
+                        result["error"] = f"YouTube API returned HTTP {resp.status}."
         except Exception as exc:
             result["error"] = f"YouTube API lookup failed: {exc}"
 
@@ -1142,6 +1265,7 @@ async def probe_youtube_metadata(url: str, timeout: float = 10.0) -> Dict[str, A
                     _parse_youtube_html_metadata(html, result)
                 elif resp.status in (403, 404, 410):
                     result["is_private_or_unavailable"] = True
+                    result["unavailable_reason"] = "private" if resp.status == 403 else "deleted"
                     result["error"] = f"YouTube returned HTTP {resp.status}."
                 else:
                     result["error"] = f"YouTube returned HTTP {resp.status}."
@@ -1150,6 +1274,45 @@ async def probe_youtube_metadata(url: str, timeout: float = 10.0) -> Dict[str, A
             result["error"] = str(exc)
 
     return result
+
+
+def format_youtube_public_metadata(meta: Dict[str, Any]) -> str:
+    """Formats public YouTube metadata into a concise text block for metadata-only fallbacks."""
+    if not isinstance(meta, dict):
+        return ""
+    title = str(meta.get("title") or "").strip()
+    description = str(meta.get("description") or "").strip()
+    if not title and not description:
+        return ""
+
+    lines: List[str] = []
+    if title:
+        lines.append(f"Title: {title}")
+    channel = str(meta.get("channel_title") or "").strip()
+    if channel:
+        lines.append(f"Channel: {channel}")
+    dur = meta.get("duration_seconds")
+    if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
+        lines.append(f"Duration: {format_duration(float(dur))}")
+    if meta.get("is_age_restricted"):
+        lines.append("Content Rating: Age-Restricted (18+ / sign-in required on YouTube)")
+    if meta.get("is_unlisted"):
+        lines.append("Visibility: Unlisted")
+    tags = meta.get("tags")
+    if isinstance(tags, list) and tags:
+        clean_tags = [str(t).strip() for t in tags[:15] if isinstance(t, str) and t.strip()]
+        if clean_tags:
+            lines.append(f"Tags: {', '.join(clean_tags)}")
+    if description:
+        lines.append(f"Description:\n{description[:1600]}")
+    canon_url = str(meta.get("canonical_url") or "").strip()
+    if canon_url:
+        lines.append(f"URL: {canon_url}")
+
+    block = "\n".join(lines)
+    if len(block) > 2400:
+        block = block[:2397] + "..."
+    return block
 
 
 # ---------------------------------------------------------------------------

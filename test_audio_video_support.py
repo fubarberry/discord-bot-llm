@@ -2894,6 +2894,315 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
             with self.assertRaises(ValueError):
                 asyncio.run(llm_client_gemini.upload_gemini_file_from_url("https://pds.example/big", max_size=1000, api_key="test-key"))
 
+    def test_youtube_data_api_and_login_required_classification(self):
+        yt_url = "https://www.youtube.com/watch?v=9hE5-98ZeCg"
+        api_cases = [
+            (
+                "public",
+                {
+                    "items": [{
+                        "snippet": {
+                            "title": "Public Demo",
+                            "channelTitle": "TestChannel",
+                            "description": "A clean public clip.",
+                            "tags": ["demo", "test"],
+                            "liveBroadcastContent": "none",
+                        },
+                        "contentDetails": {"duration": "PT2M5S", "contentRating": {}},
+                        "status": {"privacyStatus": "public"},
+                    }]
+                },
+                {
+                    "title": "Public Demo",
+                    "channel_title": "TestChannel",
+                    "description": "A clean public clip.",
+                    "tags": ["demo", "test"],
+                    "duration_seconds": 125.0,
+                    "privacy_status": "public",
+                    "is_age_restricted": False,
+                    "is_unlisted": False,
+                    "is_private_or_unavailable": False,
+                    "metadata_source": "youtube_api",
+                },
+            ),
+            (
+                "age_restricted",
+                {
+                    "items": [{
+                        "snippet": {
+                            "title": "Intense Documentary",
+                            "channelTitle": "HistoryLab",
+                            "description": "Contains graphic battlefield photography.",
+                            "tags": ["history", "warning"],
+                            "liveBroadcastContent": "none",
+                        },
+                        "contentDetails": {
+                            "duration": "PT3M10S",
+                            "contentRating": {"ytRating": "ytAgeRestricted"},
+                        },
+                        "status": {"privacyStatus": "public"},
+                    }]
+                },
+                {
+                    "duration_seconds": 190.0,
+                    "is_age_restricted": True,
+                    "requires_sign_in": True,
+                    "is_private_or_unavailable": False,
+                    "is_unlisted": False,
+                },
+            ),
+            (
+                "unlisted",
+                {
+                    "items": [{
+                        "snippet": {
+                            "title": "Internal Review",
+                            "channelTitle": "Team",
+                            "description": "Unlisted walkthrough.",
+                            "liveBroadcastContent": "none",
+                        },
+                        "contentDetails": {"duration": "PT1M0S"},
+                        "status": {"privacyStatus": "unlisted"},
+                    }]
+                },
+                {
+                    "is_unlisted": True,
+                    "unavailable_reason": "unlisted",
+                    "privacy_status": "unlisted",
+                    "is_private_or_unavailable": False,
+                },
+            ),
+            (
+                "private_empty",
+                {"items": []},
+                {
+                    "is_private_or_unavailable": True,
+                    "unavailable_reason": "private",
+                    "metadata_source": "youtube_api",
+                },
+            ),
+        ]
+        captured_urls = []
+        for label, payload, expected in api_cases:
+            def _make_api_handler(body_dict):
+                def _handler(method, url, **kwargs):
+                    captured_urls.append(url)
+                    return _FakeAsyncResponse(status=200, text_body=json.dumps(body_dict))
+                return _handler
+
+            fake_aio = SimpleNamespace(
+                ClientTimeout=lambda total=None: SimpleNamespace(total=total),
+                ClientSession=lambda *args, **kwargs: _FakeClientSession(_make_api_handler(payload)),
+            )
+            with patch.dict(os.environ, {"YOUTUBE_API_KEY": ""}, clear=False), \
+                 patch.object(media_utils, "aiohttp", fake_aio):
+                res = asyncio.run(media_utils.probe_youtube_metadata(yt_url, api_key="AIzaTestKey123"))
+            for k, v in expected.items():
+                self.assertEqual(res.get(k), v, msg=f"{label}:{k}")
+        self.assertTrue(all("part=contentDetails,snippet,liveStreamingDetails,status" in u for u in captured_urls))
+        self.assertTrue(all("key=AIzaTestKey123" in u for u in captured_urls))
+
+        # HTML LOGIN_REQUIRED classification
+        html_cases = [
+            (
+                "age",
+                '<meta property="og:title" content="Age Gated Clip"><meta property="og:description" content="Viewer discretion advised."><script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm your age"}};</script>',
+                {"is_private_or_unavailable": True, "is_age_restricted": True, "requires_sign_in": True, "unavailable_reason": "age_restricted", "title": "Age Gated Clip", "description": "Viewer discretion advised."},
+            ),
+            (
+                "bot_check",
+                '<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you\'re not a bot"}};</script>',
+                {"is_private_or_unavailable": True, "requires_sign_in": True, "unavailable_reason": "bot_check"},
+            ),
+            (
+                "private",
+                '<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Private video"}};</script>',
+                {"is_private_or_unavailable": True, "unavailable_reason": "private"},
+            ),
+        ]
+        for label, html_body, expected in html_cases:
+            def _make_html_handler(body):
+                def _handler(method, url, **kwargs):
+                    return _FakeAsyncResponse(status=200, text_body=body)
+                return _handler
+
+            fake_aio = SimpleNamespace(
+                ClientTimeout=lambda total=None: SimpleNamespace(total=total),
+                ClientSession=lambda *args, **kwargs: _FakeClientSession(_make_html_handler(html_body)),
+            )
+            with patch.dict(os.environ, {"YOUTUBE_API_KEY": ""}, clear=False), \
+                 patch.object(media_utils, "aiohttp", fake_aio):
+                res = asyncio.run(media_utils.probe_youtube_metadata(yt_url))
+            for k, v in expected.items():
+                self.assertEqual(res.get(k), v, msg=f"html:{label}:{k}")
+
+        # format_youtube_public_metadata includes rating & fields
+        formatted = media_utils.format_youtube_public_metadata({
+            "title": "Intense Doc",
+            "channel_title": "HistoryLab",
+            "duration_seconds": 190.0,
+            "is_age_restricted": True,
+            "tags": ["history", "cw"],
+            "description": "Viewer warning.",
+            "canonical_url": yt_url,
+        })
+        self.assertIn("Age-Restricted (18+ / sign-in required on YouTube)", formatted)
+        self.assertIn("Channel: HistoryLab", formatted)
+        self.assertIn("Duration: 3:10", formatted)
+
+    def test_youtube_api_key_persistence_and_info_masking(self):
+        secret_key = "AIzaSuperSecretNeverLeak999"
+        cwd = os.getcwd()
+        os.chdir(self._tmp.name)
+        try:
+            b = _make_bot(self._tmp.name)
+            b.youtube_api_key = secret_key
+            bot_mod.LLMBot.save_settings(b)
+            with open("settings.json", "r") as f:
+                saved = json.load(f)
+            self.assertEqual(saved["youtube_api_key"], secret_key)
+            self.assertEqual(b.get_youtube_api_key(), secret_key)
+            self.assertEqual(b.get_youtube_api_key_source(), "settings")
+            info_txt = bot_mod._format_video_audio_info(b, SimpleNamespace(get_role=lambda _: None))
+            self.assertIn("YouTube API: ✅", info_txt)
+            self.assertNotIn(secret_key, info_txt)
+
+            # Env fallback works when settings key is cleared
+            b.youtube_api_key = ""
+            with patch.dict(os.environ, {"YOUTUBE_API_KEY": "AIzaEnvFallback"}, clear=False):
+                self.assertEqual(b.get_youtube_api_key(), "AIzaEnvFallback")
+                self.assertEqual(b.get_youtube_api_key_source(), "env")
+        finally:
+            os.chdir(cwd)
+
+    def test_youtube_metadata_fallback_and_block_reason(self):
+        yt_url = "https://www.youtube.com/watch?v=9hE5-98ZeCg"
+        yt_key = media_utils.build_media_dedup_key("video", youtube_id="9hE5-98ZeCg")
+
+        # 1. promptFeedback.blockReason captured in _execute_gemini_media_request
+        def _block_handler(method, url, **kwargs):
+            return _FakeAsyncResponse(
+                status=200,
+                lines=[
+                    b'data: {"promptFeedback":{"blockReason":"SAFETY"}}\n',
+                    b"data: [DONE]\n",
+                ],
+            )
+
+        fake_aio_block = SimpleNamespace(
+            ClientTimeout=lambda total=None: SimpleNamespace(total=total),
+            ClientSession=lambda timeout=None: _FakeClientSession(_block_handler),
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+             patch.object(llm_client_gemini, "aiohttp", fake_aio_block):
+            block_res = asyncio.run(
+                llm_client_gemini._execute_gemini_media_request(
+                    model_name="gemini-4-hydrogen",
+                    prompt="Summarize",
+                    system_prompt="Sys",
+                    history=[],
+                    videos=[{"uri": yt_url, "is_youtube": True}],
+                    video_mode=media_utils.VIDEO_MODE_AGENTIC,
+                    api_key="test-key",
+                )
+            )
+        self.assertIn("Block reason: SAFETY", block_res)
+
+        # 2. Age-restricted video via API key where Gemini rejects with 403 -> falls back to metadata summary, 0 quota, no cache
+        self.bot.youtube_api_key = "AIzaConfigured"
+        self.bot._media_cache.clear()
+        self.bot._media_usage.clear()
+        age_meta = {
+            "video_id": "9hE5-98ZeCg",
+            "canonical_url": yt_url,
+            "title": "Graphic Crash Analysis",
+            "channel_title": "SafetyBoard",
+            "description": "Includes severe accident footage; viewer discretion advised.",
+            "tags": ["safety", "crash"],
+            "duration_seconds": 120.0,
+            "privacy_status": "public",
+            "is_live": False,
+            "is_private_or_unavailable": False,
+            "is_age_restricted": True,
+            "is_unlisted": False,
+            "requires_sign_in": True,
+            "unavailable_reason": None,
+            "metadata_source": "youtube_api",
+            "error": None,
+        }
+        msg_403 = _make_discord_message(401, f"give me a content warning for {yt_url}", bot_user=self.bot.user)
+        llm_403 = AsyncMock(side_effect=[
+            "⚠️ **Gemini API Error**: 403 PERMISSION_DENIED: Video requires authentication",
+            "Content warning: based on metadata, this video includes severe accident footage.",
+        ])
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=True))), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=age_meta)), \
+             patch.object(bot_mod, "get_llm_response", new=llm_403):
+            asyncio.run(self.bot.on_message(msg_403))
+        self.assertEqual(llm_403.await_count, 2)
+        self.assertIn("[Public YouTube Video Metadata]", llm_403.call_args_list[1].args[0])
+        self.assertIsNone(llm_403.call_args_list[1].kwargs.get("videos"))
+        sent_403 = " ".join(str(c.kwargs.get("content", "")) for c in msg_403._status_msg.edit.call_args_list)
+        self.assertIn("public YouTube metadata only", sent_403)
+        self.assertEqual(self.bot.get_user_daily_media_usage(101, "video"), 0)
+        self.assertNotIn(yt_key, self.bot._media_cache)
+
+        # 3. Finish reason: SAFETY also falls back to metadata
+        msg_safety = _make_discord_message(402, f"summarize {yt_url}", bot_user=self.bot.user)
+        llm_safety = AsyncMock(side_effect=[
+            "⚠️ **Gemini Error**: Model returned no text. Finish reason: SAFETY.",
+            "Metadata summary: SafetyBoard documentary.",
+        ])
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=True))), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=age_meta)), \
+             patch.object(bot_mod, "get_llm_response", new=llm_safety):
+            asyncio.run(self.bot.on_message(msg_safety))
+        self.assertEqual(llm_safety.await_count, 2)
+        self.assertEqual(self.bot.get_user_daily_media_usage(101, "video"), 0)
+
+        # 4. Transient 429 error does NOT trigger metadata fallback
+        msg_429 = _make_discord_message(403, f"summarize {yt_url}", bot_user=self.bot.user)
+        llm_429 = AsyncMock(return_value="⚠️ **Gemini API Error (Rate Limit/Quota)**: 429 RESOURCE_EXHAUSTED")
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=True))), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=age_meta)), \
+             patch.object(bot_mod, "get_llm_response", new=llm_429):
+            asyncio.run(self.bot.on_message(msg_429))
+        self.assertEqual(llm_429.await_count, 1)
+
+        # 5. Unlisted video skips Gemini video call and runs text-only metadata fallback directly
+        unlisted_meta = dict(age_meta, is_age_restricted=False, requires_sign_in=False, is_unlisted=True, privacy_status="unlisted", unavailable_reason="unlisted")
+        msg_unlisted = _make_discord_message(404, f"summarize {yt_url}", bot_user=self.bot.user)
+        llm_unlisted = AsyncMock(return_value="Unlisted summary from description.")
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=True))), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=unlisted_meta)), \
+             patch.object(bot_mod, "get_llm_response", new=llm_unlisted):
+            asyncio.run(self.bot.on_message(msg_unlisted))
+        self.assertEqual(llm_unlisted.await_count, 1)
+        self.assertIsNone(llm_unlisted.call_args.kwargs.get("videos"))
+        sent_unlisted = " ".join(str(c.kwargs.get("content", "")) for c in msg_unlisted._status_msg.edit.call_args_list)
+        self.assertIn("unlisted video", sent_unlisted)
+        self.assertEqual(self.bot.get_user_daily_media_usage(101, "video"), 0)
+
+        # 6. HTML bot check & age-restricted with no metadata (no API key) give specific messages
+        self.bot.youtube_api_key = ""
+        with patch.dict(os.environ, {"YOUTUBE_API_KEY": ""}, clear=False):
+            msg_bot = _make_discord_message(405, f"summarize {yt_url}", bot_user=self.bot.user)
+            bot_meta = {"is_private_or_unavailable": True, "requires_sign_in": True, "unavailable_reason": "bot_check", "error": "Sign in to confirm you're not a bot"}
+            with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=True))), \
+                 patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=bot_meta)):
+                asyncio.run(self.bot.on_message(msg_bot))
+            edits_bot = " ".join(str(c.kwargs.get("content", "")) for c in msg_bot._status_msg.edit.call_args_list)
+            self.assertIn("YouTube Bot Check", edits_bot)
+            self.assertIn("/settings", edits_bot)
+
+            msg_age_empty = _make_discord_message(406, f"summarize {yt_url}", bot_user=self.bot.user)
+            age_empty_meta = {"is_private_or_unavailable": True, "is_age_restricted": True, "requires_sign_in": True, "unavailable_reason": "age_restricted", "title": None, "description": None}
+            with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=True))), \
+                 patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=age_empty_meta)):
+                asyncio.run(self.bot.on_message(msg_age_empty))
+            edits_age = " ".join(str(c.kwargs.get("content", "")) for c in msg_age_empty._status_msg.edit.call_args_list)
+            self.assertIn("Age-Restricted YouTube Video", edits_age)
+
 
 if __name__ == "__main__":
     unittest.main()

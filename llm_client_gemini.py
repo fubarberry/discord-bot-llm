@@ -1387,6 +1387,7 @@ async def _execute_gemini_media_request(
     seen_queries = set()
     latest_usage: Optional[Dict[str, Any]] = None
     last_finish_reason: Optional[str] = None
+    prompt_block_reason: Optional[str] = None
     received_any_bytes = False
     ttft_deadline = (time.monotonic() + ttft_timeout) if ttft_timeout else None
     total_deadline = (time.monotonic() + total_timeout) if total_timeout else None
@@ -1397,7 +1398,7 @@ async def _execute_gemini_media_request(
         return RuntimeError(f"Gemini SSE event exceeded {MAX_SSE_LINE_BYTES} byte safety limit.")
 
     def _process_sse_line(raw_line: bytes) -> None:
-        nonlocal latest_usage, last_finish_reason, any_grounding_meta
+        nonlocal latest_usage, last_finish_reason, prompt_block_reason, any_grounding_meta
         line = raw_line.decode("utf-8", errors="ignore").strip()
         if not line or not line.startswith("data:"):
             return
@@ -1410,6 +1411,12 @@ async def _execute_gemini_media_request(
             return
         if not isinstance(chunk_data, dict):
             return
+
+        pf = chunk_data.get("promptFeedback")
+        if isinstance(pf, dict):
+            br = pf.get("blockReason")
+            if br:
+                prompt_block_reason = str(br)
 
         candidates = chunk_data.get("candidates")
         if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
@@ -1560,6 +1567,8 @@ async def _execute_gemini_media_request(
     if not result_text:
         if last_finish_reason:
             return f"⚠️ **Gemini Error**: Model returned no text. Finish reason: {last_finish_reason}."
+        if prompt_block_reason:
+            return f"⚠️ **Gemini Error**: Request was blocked by Gemini safety/policy filters. Block reason: {prompt_block_reason}."
         return "⚠️ **Gemini Error**: No candidate responses received from the model."
 
     if use_google_search and merged_sources:

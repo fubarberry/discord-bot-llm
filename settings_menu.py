@@ -9,6 +9,7 @@ fake `discord` modules that omit `discord.ui`.
 
 from __future__ import annotations
 
+import os
 import discord
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -1077,6 +1078,14 @@ class SettingsMenuView(_BaseDiscordView):
                 style_name="danger",
                 disabled=(admin_disabled or getattr(self.bot, "video_role_id", None) is None),
             )
+            self._add_button(
+                "🔑 YouTube API Key",
+                "settings_youtube_api_key",
+                self._on_open_youtube_api_key_modal,
+                row=4,
+                style_name="secondary",
+                disabled=admin_disabled,
+            )
 
         elif cat == "safety":
             admin_disabled = not self.is_admin
@@ -1350,6 +1359,19 @@ class SettingsMenuView(_BaseDiscordView):
                 name="Allowed Role",
                 value=f"**{role_note}**\n*Admins always allowed.*",
                 inline=True,
+            )
+            settings_yt_key = str(getattr(bot, "youtube_api_key", "") or "").strip()
+            env_yt_key = os.getenv("YOUTUBE_API_KEY", "").strip()
+            if settings_yt_key:
+                yt_status = "✅ Configured (`settings.json`)"
+            elif env_yt_key:
+                yt_status = "✅ Configured (`.env`)"
+            else:
+                yt_status = "⚪ Not set *(HTML fallback)*"
+            embed.add_field(
+                name="YouTube Data API v3",
+                value=f"{yt_status}\n*Avoids HTML bot checks & enables public metadata fallback for age-restricted videos.*",
+                inline=False,
             )
             if not self.is_admin:
                 embed.add_field(
@@ -2134,6 +2156,47 @@ class SettingsMenuView(_BaseDiscordView):
         if normalize_video_mode(getattr(self.bot, "video_processing_mode", VIDEO_MODE_AGENTIC)) == VIDEO_MODE_AGENTIC and not model_supports_agentic_video(clean):
             msg += f" ⚠️ `{clean}` does not support Agentic Video Mode."
         await self._refresh_view(interaction, status=msg)
+
+    async def _on_open_youtube_api_key_modal(self, interaction: Any) -> None:
+        if not await self._require_admin(interaction):
+            return
+        modal = _BaseSettingsModal(
+            title="Set YouTube Data API v3 Key",
+            custom_id="settings_modal_youtube_api_key",
+            fields_spec=[
+                {
+                    "key": "youtube_api_key",
+                    "label": "API Key (type 'clear' to remove)",
+                    "default": "",
+                    "placeholder": "AIza... or 'clear'",
+                    "max_length": 200,
+                }
+            ],
+            submit_handler=self._submit_youtube_api_key,
+        )
+        await self._open_modal(interaction, modal)
+
+    async def _submit_youtube_api_key(self, interaction: Any, values: Dict[str, str]) -> None:
+        if not await self._require_admin(interaction):
+            return
+        raw_val = values.get("youtube_api_key", "").strip()
+        if raw_val.lower() in ("clear", "none", "off", "remove", "delete"):
+            self.bot.youtube_api_key = ""
+            self.bot.save_settings()
+            await self._refresh_view(
+                interaction,
+                status="✅ YouTube Data API v3 key cleared from settings.json.",
+            )
+            return
+        if not raw_val or any(ch.isspace() for ch in raw_val):
+            await _send_ephemeral(interaction, "❌ Invalid API key (cannot be blank or contain spaces).")
+            return
+        self.bot.youtube_api_key = raw_val
+        self.bot.save_settings()
+        await self._refresh_view(
+            interaction,
+            status="✅ YouTube Data API v3 key saved to settings.json (hidden for security).",
+        )
 
     # --- Limits, Cache & Budget callbacks ---
 

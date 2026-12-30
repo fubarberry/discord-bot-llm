@@ -969,6 +969,60 @@ class TestSettingsMenu(unittest.TestCase):
         self.assertTrue(any("/videomode" in n for n in field_names))
         self.assertTrue(any("/longoutput" in n for n in field_names))
 
+    def test_youtube_api_key_button_modal_masking_and_validation(self):
+        secret = "AIzaSecretVideoKey12345"
+        # Non-admin sees button disabled and cannot open modal
+        ro_view, _ = self._new_view(category="video", is_admin=False)
+        ro_embed, _ = ro_view.render()
+        _assert_discord_limits(self, ro_embed, ro_view)
+        ro_ctrl = _find_ctrl(ro_view, "settings_youtube_api_key")
+        self.assertIsNotNone(ro_ctrl)
+        self.assertTrue(ro_ctrl["disabled"])
+        bad_actor = _make_interaction(2, False, bot=self.bot)
+        asyncio.run(ro_ctrl["callback"](bad_actor))
+        bad_actor.response.send_modal.assert_not_called()
+
+        # Admin opens modal (default is always blank so raw secret is never shown)
+        self.bot.youtube_api_key = ""
+        view, _ = self._new_view(category="video", is_admin=True)
+        embed, _ = view.render()
+        _assert_discord_limits(self, embed, view)
+        yt_field = next(f for f in embed.fields if "YouTube Data API" in f.name)
+        self.assertIn("Not set", yt_field.value)
+
+        open_inter = _make_interaction(1, True, bot=self.bot)
+        asyncio.run(_find_ctrl(view, "settings_youtube_api_key")["callback"](open_inter))
+        modal = open_inter.response.send_modal.call_args.args[0]
+
+        # Reject invalid whitespace key
+        bad_inter = _make_interaction(1, True, bot=self.bot)
+        self._submit_modal(modal, bad_inter, {"youtube_api_key": "bad key with spaces"})
+        self.assertIn("❌", bad_inter.response.send_message.call_args.args[0])
+        self.assertEqual(self.bot.youtube_api_key, "")
+
+        # Save valid key without leaking raw value in status or embed
+        save_inter = _make_interaction(1, True, bot=self.bot)
+        self._submit_modal(modal, save_inter, {"youtube_api_key": secret})
+        self.assertEqual(self.bot.youtube_api_key, secret)
+        self.assertNotIn(secret, view.status_message)
+        embed_saved, _ = view.render()
+        _assert_discord_limits(self, embed_saved, view)
+        yt_field_saved = next(f for f in embed_saved.fields if "YouTube Data API" in f.name)
+        self.assertIn("Configured (`settings.json`)", yt_field_saved.value)
+        self.assertNotIn(secret, yt_field_saved.value)
+
+        # Modal default remains empty even when a key is saved
+        reopen_inter = _make_interaction(1, True, bot=self.bot)
+        asyncio.run(_find_ctrl(view, "settings_youtube_api_key")["callback"](reopen_inter))
+        modal2 = reopen_inter.response.send_modal.call_args.args[0]
+        self.assertEqual(modal2.fields_spec[0]["default"], "")
+
+        # Clear key with 'clear'
+        clear_inter = _make_interaction(1, True, bot=self.bot)
+        self._submit_modal(modal2, clear_inter, {"youtube_api_key": "clear"})
+        self.assertEqual(self.bot.youtube_api_key, "")
+        self.assertIn("cleared", view.status_message)
+
 
 if __name__ == "__main__":
     unittest.main()

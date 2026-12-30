@@ -22,6 +22,7 @@
     "video_cooldown_seconds": 60,
     "video_role_id": null,
     "video_role_name": null,
+    "youtube_api_key": "",
     "daily_budget_usd": 0.0,
     "monthly_budget_usd": 0.0,
     "gemini_timeout": 5.0,
