@@ -18,7 +18,7 @@ import re
 import struct
 import urllib.parse
 import wave
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import aiohttp
@@ -61,6 +61,13 @@ SUPPORTED_VIDEO_EXTENSIONS = (
     ".mp4", ".mov", ".webm", ".avi", ".mpeg",
     ".mpg", ".wmv", ".flv", ".3gp", ".3gpp", ".m4v",
 )
+SUPPORTED_HLS_EXTENSIONS = (".m3u8", ".m3u")
+HLS_MIME_TYPES = (
+    "application/vnd.apple.mpegurl",
+    "application/x-mpegurl",
+    "audio/mpegurl",
+    "audio/x-mpegurl",
+)
 VIDEO_EXT_TO_MIME: Dict[str, str] = {
     ".mp4": "video/mp4",
     ".m4v": "video/mp4",
@@ -74,11 +81,29 @@ VIDEO_EXT_TO_MIME: Dict[str, str] = {
     ".3gp": "video/3gpp",
     ".3gpp": "video/3gpp",
 }
+_KNOWN_IFRAME_VIDEO_HOSTS = {
+    "open.spotify.com",
+    "w.soundcloud.com",
+    "player.vimeo.com",
+    "player.twitch.tv",
+    "clips.twitch.tv",
+    "embed.music.apple.com",
+    "embed.podcasts.apple.com",
+    "coub.com",
+    "geo.dailymotion.com",
+    "kick.com",
+    "bandcamp.com",
+}
+_NON_VIDEO_EMBED_EXTENSIONS = (
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+    ".svg", ".ico", ".avif", ".pdf", ".html", ".htm",
+)
 
 # Size, count, duration, quota, cooldown, cache, and concurrency defaults (tuned for Pi 3 RAM)
 INLINE_MEDIA_MAX_BYTES = 14 * 1024 * 1024  # Use Files API above 14 MB so base64 stays safely under 20 MB
 MAX_AUDIO_FILE_SIZE = 20 * 1024 * 1024
 MAX_VIDEO_FILE_SIZE = 25 * 1024 * 1024
+MAX_STREAMED_VIDEO_FILE_SIZE = 100 * 1024 * 1024
 MAX_VIDEOS_PER_REQUEST = 1
 MAX_AUDIO_PER_REQUEST = 2
 DEFAULT_LOCAL_VIDEO_MAX_DURATION = 180   # 3 min
@@ -374,6 +399,125 @@ def is_direct_audio_url(url: str) -> bool:
     if parsed.scheme.lower() not in ("http", "https"):
         return False
     return parsed.path.lower().endswith(SUPPORTED_AUDIO_EXTENSIONS)
+
+
+def is_hls_playlist_url(url: str) -> bool:
+    """Returns True if url path ends with a supported HLS playlist extension (.m3u8/.m3u)."""
+    if not url or not isinstance(url, str):
+        return False
+    cleaned = url.strip().strip("<>").rstrip(".,;:!?)")
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    return parsed.path.lower().endswith(SUPPORTED_HLS_EXTENSIONS)
+
+
+def is_known_html_iframe_video_url(url: str) -> bool:
+    """Returns True if url matches a known HTML iframe/player embed rather than a direct media stream."""
+    if not url or not isinstance(url, str):
+        return False
+    if is_direct_video_url(url) or is_hls_playlist_url(url):
+        return False
+    cleaned = url.strip().strip("<>").rstrip(".,;:!?)")
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    if host in _KNOWN_IFRAME_VIDEO_HOSTS or host.endswith(".bandcamp.com"):
+        return True
+    if host in ("vimeo.com", "www.vimeo.com") and "/video/" in path:
+        return True
+    segs = [s for s in path.split("/") if s]
+    if any(s in ("embed", "embeddedplayer") for s in segs):
+        return True
+    if path.startswith("/player/"):
+        return True
+    return False
+
+
+def is_candidate_embed_video_url(url: str, embed_type: str = "") -> bool:
+    """
+    Returns True if a Discord embed.video URL is a candidate playable video stream
+    (direct video file, HLS playlist, or extensionless social proxy such as d.fxtwitter.com),
+    excluding gifv embeds, YouTube URLs, known HTML iframes, and non-video file extensions.
+    """
+    if (embed_type or "").strip().lower() == "gifv":
+        return False
+    if not url or not isinstance(url, str):
+        return False
+    cleaned = url.strip().strip("<>").rstrip(".,;:!?)")
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if is_youtube_url(cleaned) or is_known_html_iframe_video_url(cleaned):
+        return False
+    if is_direct_video_url(cleaned) or is_hls_playlist_url(cleaned):
+        return True
+    if parsed.path.lower().endswith(_NON_VIDEO_EMBED_EXTENSIONS):
+        return False
+    return True
+
+
+def parse_bluesky_video_url(url: str) -> Optional[Tuple[str, str]]:
+    """
+    Extracts (did, cid) from Bluesky video CDN/watch URLs:
+    - https://video.bsky.app/watch/{did}/{cid}/...
+    - https://video.cdn.bsky.app/hls/{did}/{cid}/...
+    """
+    if not url or not isinstance(url, str):
+        return None
+    cleaned = url.strip().strip("<>").rstrip(".,;:!?)")
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception:
+        return None
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower()
+    segs = [s for s in (parsed.path or "").split("/") if s]
+    if host == "video.bsky.app" and len(segs) >= 3 and segs[0] == "watch":
+        raw_did, raw_cid = segs[1], segs[2]
+    elif host == "video.cdn.bsky.app" and len(segs) >= 3 and segs[0] == "hls":
+        raw_did, raw_cid = segs[1], segs[2]
+    else:
+        return None
+    did = urllib.parse.unquote(raw_did).strip()
+    cid = urllib.parse.unquote(raw_cid).strip()
+    if not did.startswith(("did:plc:", "did:web:")) or any(ch.isspace() or ch == "/" for ch in did):
+        return None
+    if len(cid) < 10 or not re.fullmatch(r"[A-Za-z0-9]+", cid):
+        return None
+    return (did, cid)
+
+
+def video_mime_to_extension(mime_type: str) -> str:
+    """Maps a video MIME type to a file extension (defaults to '.mp4')."""
+    base_ct = (mime_type or "").split(";", 1)[0].strip().lower()
+    mapping = {
+        "video/mp4": ".mp4",
+        "video/webm": ".webm",
+        "video/mov": ".mov",
+        "video/quicktime": ".mov",
+        "video/avi": ".avi",
+        "video/x-msvideo": ".avi",
+        "video/mpeg": ".mpeg",
+        "video/mpg": ".mpeg",
+        "video/3gpp": ".3gp",
+        "video/wmv": ".wmv",
+        "video/x-ms-wmv": ".wmv",
+        "video/x-flv": ".flv",
+    }
+    return mapping.get(base_ct, ".mp4")
 
 
 def build_media_dedup_key(
@@ -1173,3 +1317,276 @@ def parse_timestamp_clip(
     if end_s <= start_s:
         return None
     return (int(start_s), int(end_s))
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python HLS playlist probing, fMP4 assembly, and Bluesky PDS resolution
+# ---------------------------------------------------------------------------
+
+def _parse_hls_attr_list(raw_attrs: str) -> Dict[str, str]:
+    attrs: Dict[str, str] = {}
+    for m in re.finditer(r'([A-Za-z0-9-]+)=("([^"]*)"|[^,]*)', raw_attrs or ""):
+        key = m.group(1).upper()
+        val = m.group(3) if m.group(3) is not None else m.group(2)
+        attrs[key] = val.strip()
+    return attrs
+
+
+def parse_hls_master_variants(m3u8_text: str, base_url: str) -> List[Dict[str, Any]]:
+    """Parses #EXT-X-STREAM-INF variants from an HLS master playlist, sorted lowest bandwidth first."""
+    variants: List[Dict[str, Any]] = []
+    if not m3u8_text or not isinstance(m3u8_text, str):
+        return variants
+
+    pending_attrs: Optional[Dict[str, str]] = None
+    for raw_line in m3u8_text.splitlines():
+        line = raw_line.strip().lstrip("\ufeff")
+        if not line:
+            continue
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            pending_attrs = _parse_hls_attr_list(line.split(":", 1)[1])
+            continue
+        if line.startswith("#"):
+            continue
+        if pending_attrs is not None:
+            raw_bw = pending_attrs.get("BANDWIDTH") or pending_attrs.get("AVERAGE-BANDWIDTH") or "0"
+            try:
+                bw = int(raw_bw)
+            except ValueError:
+                bw = 0
+            try:
+                avg_bw = int(pending_attrs.get("AVERAGE-BANDWIDTH", "0"))
+            except ValueError:
+                avg_bw = bw
+            variants.append({
+                "url": urllib.parse.urljoin(base_url, line),
+                "bandwidth": bw,
+                "average_bandwidth": avg_bw,
+                "resolution": pending_attrs.get("RESOLUTION", ""),
+                "codecs": pending_attrs.get("CODECS", ""),
+            })
+            pending_attrs = None
+
+    variants.sort(key=lambda v: (v["bandwidth"] if v["bandwidth"] > 0 else float("inf")))
+    return variants
+
+
+def parse_hls_media_playlist(m3u8_text: str, base_url: str) -> Dict[str, Any]:
+    """Parses an HLS media playlist into VOD/live state, duration, encryption, and segment URLs."""
+    total_extinf = 0.0
+    extinf_count = 0
+    has_endlist = False
+    playlist_type = ""
+    init_segment_url: Optional[str] = None
+    is_encrypted = False
+    segment_urls: List[str] = []
+
+    for raw_line in (m3u8_text or "").splitlines():
+        line = raw_line.strip().lstrip("\ufeff")
+        if not line:
+            continue
+        upper = line.upper()
+        if upper == "#EXT-X-ENDLIST":
+            has_endlist = True
+        elif upper.startswith("#EXT-X-PLAYLIST-TYPE:"):
+            playlist_type = line.split(":", 1)[1].strip().upper()
+        elif upper.startswith("#EXT-X-MAP:"):
+            attrs = _parse_hls_attr_list(line.split(":", 1)[1])
+            map_uri = attrs.get("URI")
+            if map_uri:
+                init_segment_url = urllib.parse.urljoin(base_url, map_uri)
+        elif upper.startswith("#EXT-X-KEY:"):
+            attrs = _parse_hls_attr_list(line.split(":", 1)[1])
+            method = (attrs.get("METHOD") or "").upper()
+            if method and method != "NONE":
+                is_encrypted = True
+        elif upper.startswith("#EXTINF:"):
+            dur_part = line.split(":", 1)[1].split(",", 1)[0].strip()
+            try:
+                dur_val = float(dur_part)
+                if dur_val >= 0 and math.isfinite(dur_val):
+                    total_extinf += dur_val
+                    extinf_count += 1
+            except ValueError:
+                pass
+        elif not line.startswith("#"):
+            segment_urls.append(urllib.parse.urljoin(base_url, line))
+
+    is_vod = has_endlist or playlist_type == "VOD"
+    is_live = not is_vod
+    duration_seconds = round(total_extinf, 3) if extinf_count > 0 else None
+    is_fmp4 = bool(init_segment_url) or (
+        bool(segment_urls)
+        and all(_extract_path_ext(u) in (".m4s", ".mp4", ".m4v") for u in segment_urls)
+    )
+    return {
+        "is_vod": is_vod,
+        "is_live": is_live,
+        "is_encrypted": is_encrypted,
+        "duration_seconds": duration_seconds,
+        "init_segment_url": init_segment_url,
+        "segment_urls": segment_urls,
+        "is_fmp4": is_fmp4,
+    }
+
+
+async def _fetch_hls_text(session: Any, url: str, max_bytes: int = 1024 * 1024) -> Tuple[Optional[str], str, Optional[str]]:
+    async with session.get(url, allow_redirects=True) as resp:
+        if resp.status != 200:
+            return None, str(getattr(resp, "url", url)), f"HTTP {resp.status}"
+        chunks: List[bytes] = []
+        total = 0
+        async for chunk in resp.content.iter_chunked(32768):
+            total += len(chunk)
+            if total > max_bytes:
+                return None, str(getattr(resp, "url", url)), "HLS playlist exceeds 1MB limit."
+            chunks.append(chunk)
+        text = b"".join(chunks).decode("utf-8", errors="replace")
+        final_url = str(getattr(resp, "url", url))
+        return text, final_url, None
+
+
+async def probe_hls_playlist(playlist_url: str, timeout: float = 15.0) -> Dict[str, Any]:
+    """
+    Fetches and inspects an HLS (.m3u8) playlist (master or media) without ffmpeg.
+    Hard-capped at 1 MB per playlist fetch. Picks the lowest-bandwidth video variant
+    when given a master playlist to stay friendly to low-power hosts.
+    """
+    if aiohttp is None:
+        return {"error": "aiohttp is not installed"}
+    if not playlist_url or not isinstance(playlist_url, str):
+        return {"error": "Invalid HLS playlist URL."}
+
+    try:
+        headers = {"User-Agent": _BROWSER_UA}
+        client_timeout = aiohttp.ClientTimeout(total=max(5.0, float(timeout)))
+        async with aiohttp.ClientSession(headers=headers, timeout=client_timeout) as session:
+            text, final_url, err = await _fetch_hls_text(session, playlist_url)
+            if err or text is None:
+                return {"error": err or "Could not fetch HLS playlist."}
+            stripped = text.lstrip("\ufeff \t\r\n")
+            if not stripped.startswith("#EXTM3U"):
+                return {"error": "Response is not a valid HLS playlist."}
+
+            variant_url = final_url
+            if "#EXT-X-STREAM-INF" in stripped:
+                variants = parse_hls_master_variants(text, final_url)
+                if not variants:
+                    return {"error": "HLS master playlist contains no variants."}
+                # Prefer lowest-bandwidth variant that is not clearly audio-only
+                chosen = variants[0]
+                for cand in variants:
+                    codecs = (cand.get("codecs") or "").lower()
+                    res = (cand.get("resolution") or "").strip()
+                    if res or not codecs or any(v in codecs for v in ("avc", "hvc", "hev", "av01", "vp09", "vp9", "mp4v")):
+                        chosen = cand
+                        break
+                var_text, var_final_url, var_err = await _fetch_hls_text(session, chosen["url"])
+                if var_err or var_text is None:
+                    return {"error": var_err or "Could not fetch HLS variant playlist."}
+                if not var_text.lstrip("\ufeff \t\r\n").startswith("#EXTM3U"):
+                    return {"error": "HLS variant response is not a valid playlist."}
+                parsed = parse_hls_media_playlist(var_text, var_final_url)
+                variant_url = var_final_url
+            else:
+                parsed = parse_hls_media_playlist(text, final_url)
+
+            parsed["playlist_url"] = playlist_url
+            parsed["variant_url"] = variant_url
+            parsed["error"] = None
+            return parsed
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+async def download_fmp4_hls_bytes(
+    hls_meta: Dict[str, Any],
+    max_size: int = MAX_VIDEO_FILE_SIZE,
+    timeout: float = 30.0,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """
+    Concatenates unencrypted fMP4 HLS init + media segments in memory with a strict cumulative cap.
+    """
+    if aiohttp is None:
+        return None, "aiohttp is not installed."
+    urls: List[str] = []
+    init_url = hls_meta.get("init_segment_url")
+    if isinstance(init_url, str) and init_url:
+        urls.append(init_url)
+    for seg_url in (hls_meta.get("segment_urls") or []):
+        if isinstance(seg_url, str) and seg_url:
+            urls.append(seg_url)
+    if not urls:
+        return None, "HLS playlist has no downloadable segments."
+
+    buf = bytearray()
+    try:
+        headers = {"User-Agent": _BROWSER_UA}
+        client_timeout = aiohttp.ClientTimeout(total=max(10.0, float(timeout)))
+        async with aiohttp.ClientSession(headers=headers, timeout=client_timeout) as session:
+            for seg_url in urls:
+                async with session.get(seg_url, allow_redirects=True) as resp:
+                    if resp.status != 200:
+                        return None, f"Failed to fetch HLS segment (HTTP {resp.status})."
+                    async for chunk in resp.content.iter_chunked(65536):
+                        if len(buf) + len(chunk) > max_size:
+                            mb_limit = max_size / (1024 * 1024)
+                            return None, f"Embedded video exceeds the {mb_limit:.0f}MB limit."
+                        buf.extend(chunk)
+        if not buf:
+            return None, "Downloaded HLS video stream was empty."
+        return bytes(buf), None
+    except Exception as exc:
+        return None, str(exc)
+
+
+async def resolve_bluesky_blob_url(did: str, cid: str, timeout: float = 10.0) -> Optional[str]:
+    """
+    Resolves a Bluesky ATProto user DID + blob CID to its PDS com.atproto.sync.getBlob MP4 URL.
+    Returns None on invalid inputs or any lookup error.
+    """
+    if aiohttp is None or not did or not cid:
+        return None
+    clean_did = did.strip()
+    clean_cid = cid.strip()
+    if clean_did.startswith("did:plc:"):
+        did_doc_url = f"https://plc.directory/{urllib.parse.quote(clean_did, safe=':')}"
+    elif clean_did.startswith("did:web:"):
+        host = clean_did[len("did:web:"):]
+        if not host or "/" in host or any(ch.isspace() for ch in host):
+            return None
+        did_doc_url = f"https://{host}/.well-known/did.json"
+    else:
+        return None
+
+    try:
+        headers = {"User-Agent": _BROWSER_UA}
+        client_timeout = aiohttp.ClientTimeout(total=max(5.0, float(timeout)))
+        async with aiohttp.ClientSession(headers=headers, timeout=client_timeout) as session:
+            async with session.get(did_doc_url, allow_redirects=True) as resp:
+                if resp.status != 200:
+                    return None
+                raw = await resp.text()
+                doc = json.loads(raw) if raw else {}
+        if not isinstance(doc, dict):
+            return None
+        services = doc.get("service")
+        if not isinstance(services, list):
+            return None
+        endpoint: Optional[str] = None
+        for svc in services:
+            if not isinstance(svc, dict):
+                continue
+            if svc.get("id") == "#atproto_pds" or svc.get("type") == "AtprotoPersonalDataServer":
+                cand = svc.get("serviceEndpoint")
+                if isinstance(cand, str) and cand.startswith(("http://", "https://")):
+                    endpoint = cand.rstrip("/")
+                    break
+        if not endpoint:
+            return None
+        q_did = urllib.parse.quote(clean_did, safe=":")
+        q_cid = urllib.parse.quote(clean_cid, safe="")
+        return f"{endpoint}/xrpc/com.atproto.sync.getBlob?did={q_did}&cid={q_cid}"
+    except Exception:
+        return None
+

@@ -2316,6 +2316,584 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
         asyncio.run(bot_mod.setup(fresh_bot))
         self.assertIn("longoutput", {c.name for c in fresh_bot.tree.get_commands()})
 
+    def test_video_embeds_not_classified_as_images_and_thumbs_skipped(self):
+        yt_url = "https://www.youtube.com/watch?v=9hE5-98ZeCg"
+        yt_embed = SimpleNamespace(
+            type="video",
+            url=yt_url,
+            title="Chain Manufacturing",
+            thumbnail=SimpleNamespace(url="https://cdn.example.com/custom-proxy-thumb.jpg", proxy_url="https://images-ext-1.discordapp.net/external/abc/thumb.jpg"),
+            image=None,
+            video=SimpleNamespace(url="https://www.youtube.com/embed/9hE5-98ZeCg"),
+            author=None,
+            description="",
+            fields=[],
+            footer=None,
+            timestamp=None,
+        )
+        msg_yt = _make_discord_message(201, f"what happens in {yt_url}", embeds=[yt_embed], bot_user=self.bot.user)
+        info_yt = bot_mod._inspect_message_media(msg_yt)
+        self.assertTrue(info_yt["has_video_media"])
+        self.assertFalse(info_yt["has_image_media"])
+
+        # Forwarded YouTube link snapshot also does not set has_image_media=True
+        snap = SimpleNamespace(content=yt_url, attachments=[], embeds=[yt_embed])
+        msg_fwd = _make_discord_message(202, "what happens in this?", bot_user=self.bot.user)
+        msg_fwd.message_snapshots = [snap]
+        info_fwd = bot_mod._inspect_message_media(msg_fwd)
+        self.assertTrue(info_fwd["has_video_media"])
+        self.assertFalse(info_fwd["has_image_media"])
+
+        # Direct .mp4 video embed does not set has_image_media=True
+        mp4_embed = SimpleNamespace(
+            type="video",
+            url="https://cdn.example.com/clip.mp4",
+            title="Demo",
+            thumbnail=SimpleNamespace(url="https://cdn.example.com/clip_thumb.jpg", proxy_url=None),
+            image=None,
+            video=SimpleNamespace(url="https://cdn.example.com/clip.mp4"),
+            author=None,
+            description="",
+            fields=[],
+            footer=None,
+            timestamp=None,
+        )
+        msg_mp4 = _make_discord_message(203, "watch this", embeds=[mp4_embed], bot_user=self.bot.user)
+        info_mp4 = bot_mod._inspect_message_media(msg_mp4)
+        self.assertTrue(info_mp4["has_video_media"])
+        self.assertFalse(info_mp4["has_image_media"])
+
+        # Message with YouTube link + real PNG attachment has BOTH flags and skips ONLY the thumbnail
+        # even when should_process_video=False
+        png_att = SimpleNamespace(
+            id=501, filename="diagram.png", content_type="image/png", size=128,
+            read=AsyncMock(return_value=b"\x89PNG\r\n\x1a\nfake"),
+        )
+        msg_combo = _make_discord_message(
+            204,
+            f"compare this image to {yt_url}",
+            attachments=[png_att],
+            embeds=[yt_embed],
+            bot_user=self.bot.user,
+        )
+        info_combo = bot_mod._inspect_message_media(msg_combo)
+        self.assertTrue(info_combo["has_video_media"])
+        self.assertTrue(info_combo["has_image_media"])
+
+        dec_img_only = decision_agent.RoutingDecision(needs_image_processing=True, needs_video_processing=False)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=dec_img_only)), \
+             patch.object(bot_mod, "_fetch_image_from_url", new=AsyncMock()) as mock_thumb_dl, \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value="Compared diagram.")) as mock_llm:
+            asyncio.run(self.bot.on_message(msg_combo))
+        mock_thumb_dl.assert_not_called()
+        imgs = mock_llm.call_args.kwargs.get("images") or []
+        self.assertEqual(len(imgs), 1)
+        self.assertEqual(imgs[0].get("mime_type"), "image/png")
+
+    def test_agentic_video_sets_medium_thinking_only_on_minimal_models(self):
+        self.assertTrue(llm_client_gemini._model_defaults_to_minimal_thinking("gemini-3.5-flash-lite"))
+        self.assertTrue(llm_client_gemini._model_defaults_to_minimal_thinking("models/gemini-3.1-flash-lite"))
+        self.assertFalse(llm_client_gemini._model_defaults_to_minimal_thinking("gemini-3.6-flash"))
+        self.assertFalse(llm_client_gemini._model_defaults_to_minimal_thinking("gemini-4-hydrogen"))
+
+        captured = []
+
+        def _capture_handler(method, url, **kwargs):
+            captured.append({"url": url, "json": kwargs.get("json_body")})
+            return _FakeAsyncResponse(
+                status=200,
+                lines=[
+                    b'data: {"candidates":[{"content":{"parts":[{"text":"Chain links are forged."}]},"finishReason":"STOP"}]}\n',
+                    b"data: [DONE]\n",
+                ],
+            )
+
+        fake_aio = SimpleNamespace(
+            ClientTimeout=lambda total=None: SimpleNamespace(total=total),
+            ClientSession=lambda timeout=None: _FakeClientSession(_capture_handler),
+        )
+        yt_vid = [{"uri": "https://www.youtube.com/watch?v=9hE5-98ZeCg", "is_youtube": True}]
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+             patch.object(llm_client_gemini, "aiohttp", fake_aio):
+            for model, vmode in (
+                ("gemini-3.5-flash-lite", media_utils.VIDEO_MODE_AGENTIC),
+                ("gemini-3.6-flash", media_utils.VIDEO_MODE_AGENTIC),
+                ("gemini-4-hydrogen", media_utils.VIDEO_MODE_AGENTIC),
+                ("gemini-3.5-flash-lite", media_utils.VIDEO_MODE_AUDIO_ONLY),
+            ):
+                asyncio.run(
+                    llm_client_gemini._execute_gemini_media_request(
+                        model_name=model,
+                        prompt="What happens?",
+                        system_prompt="Sys",
+                        history=[],
+                        videos=yt_vid,
+                        video_mode=vmode,
+                        api_key="test-key",
+                    )
+                )
+
+        self.assertEqual(
+            captured[0]["json"]["generationConfig"].get("thinkingConfig"),
+            {"thinkingLevel": "MEDIUM"},
+        )
+        self.assertNotIn("thinkingConfig", captured[1]["json"]["generationConfig"])
+        self.assertNotIn("thinkingConfig", captured[2]["json"]["generationConfig"])
+        self.assertNotIn("thinkingConfig", captured[3]["json"]["generationConfig"])
+
+    def test_cache_and_dedup_reject_errors_and_process_media_leakage(self):
+        yt_url = "https://www.youtube.com/watch?v=9hE5-98ZeCg"
+        yt_key = media_utils.build_media_dedup_key("video", youtube_id="9hE5-98ZeCg")
+        leaked = (
+            "Asian industrial clip showing steel cable anchorage.\n\n"
+            "Let's run `process_media` to inspect the video content accurately."
+        )
+        self.assertFalse(bot_mod._is_cacheable_media_response(leaked))
+        self.assertFalse(bot_mod._is_cacheable_media_response("⚠️ API error"))
+        self.assertFalse(bot_mod._is_cacheable_media_response("🚫 Blocked"))
+        self.assertFalse(bot_mod._is_cacheable_media_response("   "))
+        self.assertTrue(bot_mod._is_cacheable_media_response("A worker bends and welds chain links."))
+
+        self.bot._media_cache.clear()
+        self.bot.cache_media_result([{"dedup_key": yt_key, "label": "Chain"}], kind="video", summary_text=leaked, mode="agentic")
+        self.assertEqual(len(self.bot._media_cache), 0)
+
+        msg = _make_discord_message(205, f"what happens in {yt_url}", bot_user=self.bot.user)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=True))), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value={
+                 "duration_seconds": 45.0, "is_live": False, "is_private_or_unavailable": False, "title": "Chain"
+             })), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value=leaked)):
+            asyncio.run(self.bot.on_message(msg))
+        self.assertEqual(len(self.bot._media_cache), 0)
+        self.assertEqual(self.bot.find_already_processed_media(55, [yt_key]), [])
+
+    def test_decision_prompts_separate_images_and_video(self):
+        q_vid_only = decision_agent._build_decisions_api_questions(
+            allow_web_search=False,
+            has_media=False,
+            allow_image_generation=False,
+            has_video=True,
+            allow_video=True,
+        )
+        self.assertNotIn("image_processing", q_vid_only)
+        self.assertIn("video_processing", q_vid_only)
+        self.assertNotIn("significant API cost", q_vid_only["video_processing"]["instructions"])
+        self.assertIn("what happens in", q_vid_only["video_processing"]["criteria"]["true_description"])
+
+        q_both = decision_agent._build_decisions_api_questions(
+            allow_web_search=False,
+            has_media=True,
+            allow_image_generation=False,
+            has_video=True,
+            allow_video=True,
+            video_already_processed=True,
+        )
+        self.assertIn("link-preview thumbnails", q_both["image_processing"]["criteria"]["false_description"])
+        self.assertIn("incomplete or does not answer", q_both["video_processing"]["criteria"]["true_description"])
+
+        ctx_text = decision_agent.format_media_context_summary({
+            "has_video_candidates": True,
+            "already_processed_videos": [{"label": "Chain", "mode": "agentic", "summary": "Old summary."}],
+        })
+        self.assertNotIn("WARNING:", ctx_text)
+        self.assertIn("ONLY if that summary already accurately and completely answers", ctx_text)
+
+    def test_hls_bluesky_and_social_video_embed_classification(self):
+        bsky_post_url = "https://mu.social/profile/hypv.bsky.social/post/3n5ssm3umvk2y"
+        bsky_m3u8 = (
+            "https://video.bsky.app/watch/"
+            "did%3Aplc%3A73hkwya2rrrfg26vdcwnmo6p/"
+            "bafkreiauwo34favsiuudb2222obem65danopmkd6gla7tfdozlzo64ip3u/"
+            "playlist.m3u8"
+        )
+        bsky_thumb = (
+            "https://video.bsky.app/watch/"
+            "did%3Aplc%3A73hkwya2rrrfg26vdcwnmo6p/"
+            "bafkreiauwo34favsiuudb2222obem65danopmkd6gla7tfdozlzo64ip3u/"
+            "thumbnail.jpg"
+        )
+
+        # Both type="article" and type="video" Bluesky / mu.social embeds are video-only
+        for emb_type in ("article", "video"):
+            bsky_embed = SimpleNamespace(
+                type=emb_type,
+                url=bsky_post_url,
+                title="julia",
+                author=SimpleNamespace(name="julia (@hypv.bsky.social)"),
+                description="clip",
+                thumbnail=SimpleNamespace(url=bsky_thumb, proxy_url=None),
+                image=None,
+                video=SimpleNamespace(url=bsky_m3u8, proxy_url=None),
+                fields=[],
+                footer=None,
+                timestamp=None,
+            )
+            msg = _make_discord_message(301, f"what happens in {bsky_post_url}", embeds=[bsky_embed], bot_user=self.bot.user)
+            info = bot_mod._inspect_message_media(msg)
+            self.assertTrue(info["has_video_media"], msg=f"Failed for type={emb_type}")
+            self.assertFalse(info["has_image_media"], msg=f"Failed for type={emb_type}")
+            self.assertEqual(info["video_urls"], [bsky_m3u8])
+            self.assertEqual(info["embeds"], [])
+
+        # Extensionless FxTwitter video embed (proxy domain in text vs x.com in embed.url)
+        fx_embed = SimpleNamespace(
+            type="video",
+            url="https://x.com/u/status/123456",
+            title="Tweet",
+            author=SimpleNamespace(name="User"),
+            description="Look",
+            thumbnail=SimpleNamespace(url="https://pbs.twimg.com/thumb.jpg", proxy_url=None),
+            image=None,
+            video=SimpleNamespace(url="https://d.fxtwitter.com/u/status/123456", proxy_url=None),
+            fields=[],
+            footer=None,
+            timestamp=None,
+        )
+        msg_fx = _make_discord_message(302, "https://fxtwitter.com/u/status/123456", embeds=[fx_embed], bot_user=self.bot.user)
+        info_fx = bot_mod._inspect_message_media(msg_fx)
+        self.assertTrue(info_fx["has_video_media"])
+        self.assertFalse(info_fx["has_image_media"])
+        self.assertEqual(info_fx["video_urls"], ["https://d.fxtwitter.com/u/status/123456"])
+        self.assertEqual(info_fx["embeds"], [])
+
+        # Tenor gifv remains non-video image embed
+        gifv_embed = SimpleNamespace(
+            type="gifv",
+            url="https://tenor.com/view/cat-12345",
+            title="Cat GIF",
+            author=None,
+            description="",
+            thumbnail=SimpleNamespace(url="https://media.tenor.com/cat.png", proxy_url=None),
+            image=None,
+            video=SimpleNamespace(url="https://media.tenor.com/cat.mp4", proxy_url=None),
+            fields=[],
+            footer=None,
+            timestamp=None,
+        )
+        msg_gif = _make_discord_message(303, "funny cat", embeds=[gifv_embed], bot_user=self.bot.user)
+        info_gif = bot_mod._inspect_message_media(msg_gif)
+        self.assertFalse(info_gif["has_video_media"])
+        self.assertTrue(info_gif["has_image_media"])
+
+        # Spotify / Vimeo HTML iframe embeds are NOT misclassified as downloadable video
+        for iframe_url in (
+            "https://open.spotify.com/embed/track/abc123",
+            "https://player.vimeo.com/video/123456",
+        ):
+            iframe_emb = SimpleNamespace(
+                type="video",
+                url=iframe_url,
+                title="Player",
+                author=None,
+                description="",
+                thumbnail=SimpleNamespace(url="https://cdn.example.com/thumb.jpg", proxy_url=None),
+                image=None,
+                video=SimpleNamespace(url=iframe_url, proxy_url=None),
+                fields=[],
+                footer=None,
+                timestamp=None,
+            )
+            msg_if = _make_discord_message(304, "listen", embeds=[iframe_emb], bot_user=self.bot.user)
+            info_if = bot_mod._inspect_message_media(msg_if)
+            self.assertFalse(info_if["has_video_media"], msg=iframe_url)
+
+        # Bluesky URL parser
+        parsed_enc = media_utils.parse_bluesky_video_url(bsky_m3u8)
+        self.assertEqual(
+            parsed_enc,
+            ("did:plc:73hkwya2rrrfg26vdcwnmo6p", "bafkreiauwo34favsiuudb2222obem65danopmkd6gla7tfdozlzo64ip3u"),
+        )
+        parsed_cdn = media_utils.parse_bluesky_video_url(
+            "https://video.cdn.bsky.app/hls/did:plc:73hkwya2rrrfg26vdcwnmo6p/bafkreiauwo34favsiuudb2222obem65danopmkd6gla7tfdozlzo64ip3u/360p/video0.ts"
+        )
+        self.assertEqual(
+            parsed_cdn,
+            ("did:plc:73hkwya2rrrfg26vdcwnmo6p", "bafkreiauwo34favsiuudb2222obem65danopmkd6gla7tfdozlzo64ip3u"),
+        )
+        parsed_web = media_utils.parse_bluesky_video_url(
+            "https://video.bsky.app/watch/did%3Aweb%3Aexample.com/bafkreiauwo34favsiuudb2222obem65danopmkd6gla7tfdozlzo64ip3u/playlist.m3u8"
+        )
+        self.assertEqual(
+            parsed_web,
+            ("did:web:example.com", "bafkreiauwo34favsiuudb2222obem65danopmkd6gla7tfdozlzo64ip3u"),
+        )
+        self.assertIsNone(media_utils.parse_bluesky_video_url("https://example.com/watch/did:plc:abc/bafkreiauwo34fav/playlist.m3u8"))
+
+        # HLS master & media playlist parsing
+        master = (
+            "#EXTM3U\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=3900000,RESOLUTION=720x1026,CODECS="avc1.4d401f,mp4a.40.2"\n'
+            "720p/video.m3u8\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=1085000,RESOLUTION=360x514,CODECS="avc1.4d401e,mp4a.40.2"\n'
+            "360p/video.m3u8\n"
+        )
+        variants = media_utils.parse_hls_master_variants(master, "https://cdn.example.com/vid/playlist.m3u8")
+        self.assertEqual(len(variants), 2)
+        self.assertEqual(variants[0]["url"], "https://cdn.example.com/vid/360p/video.m3u8")
+
+        vod_ts = (
+            "#EXTM3U\n"
+            "#EXT-X-PLAYLIST-TYPE:VOD\n"
+            "#EXTINF:6.000,\nvideo0.ts\n"
+            "#EXTINF:4.500,\nvideo1.ts\n"
+            "#EXT-X-ENDLIST\n"
+        )
+        p_ts = media_utils.parse_hls_media_playlist(vod_ts, "https://cdn.example.com/vid/360p/video.m3u8")
+        self.assertTrue(p_ts["is_vod"])
+        self.assertFalse(p_ts["is_live"])
+        self.assertFalse(p_ts["is_fmp4"])
+        self.assertFalse(p_ts["is_encrypted"])
+        self.assertEqual(p_ts["duration_seconds"], 10.5)
+
+        live_m3u8 = "#EXTM3U\n#EXTINF:2.0,\nseg0.ts\n"
+        p_live = media_utils.parse_hls_media_playlist(live_m3u8, "https://cdn.example.com/live/index.m3u8")
+        self.assertTrue(p_live["is_live"])
+        self.assertFalse(p_live["is_vod"])
+
+        fmp4_enc = (
+            "#EXTM3U\n"
+            '#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example.com/key"\n'
+            '#EXT-X-MAP:URI="init.mp4"\n'
+            "#EXTINF:3.0,\nseg0.m4s\n"
+            "#EXT-X-ENDLIST\n"
+        )
+        p_fmp4 = media_utils.parse_hls_media_playlist(fmp4_enc, "https://cdn.example.com/vid/video.m3u8")
+        self.assertTrue(p_fmp4["is_fmp4"])
+        self.assertTrue(p_fmp4["is_encrypted"])
+        self.assertEqual(p_fmp4["init_segment_url"], "https://cdn.example.com/vid/init.mp4")
+
+    def test_bluesky_mu_social_video_end_to_end_and_fail_closed(self):
+        bsky_post_url = "https://mu.social/profile/hypv.bsky.social/post/3n5ssm3umvk2y"
+        bsky_m3u8 = (
+            "https://video.bsky.app/watch/"
+            "did%3Aplc%3A73hkwya2rrrfg26vdcwnmo6p/"
+            "bafkreiauwo34favsiuudb2222obem65danopmkd6gla7tfdozlzo64ip3u/"
+            "playlist.m3u8"
+        )
+        bsky_thumb = "https://video.bsky.app/watch/did%3Aplc%3A73hkwya2rrrfg26vdcwnmo6p/bafkreiauwo34favsiuudb2222obem65danopmkd6gla7tfdozlzo64ip3u/thumbnail.jpg"
+        bsky_embed = SimpleNamespace(
+            type="article",
+            url=bsky_post_url,
+            title="julia",
+            author=SimpleNamespace(name="julia (@hypv.bsky.social)"),
+            description="",
+            thumbnail=SimpleNamespace(url=bsky_thumb, proxy_url=None),
+            image=None,
+            video=SimpleNamespace(url=bsky_m3u8, proxy_url=None),
+            fields=[],
+            footer=None,
+            timestamp=None,
+        )
+        msg = _make_discord_message(310, f"what happens in this video? {bsky_post_url}", embeds=[bsky_embed], bot_user=self.bot.user)
+        pds_blob_url = "https://inkcap.us-east.host.bsky.network/xrpc/com.atproto.sync.getBlob?did=did%3Aplc%3A73hkwya2rrrfg26vdcwnmo6p&cid=bafkreiauwo34favsiuudb2222obem65danopmkd6gla7tfdozlzo64ip3u"
+
+        uploaded = {
+            "name": "files/bsky123",
+            "uri": "https://generativelanguage.googleapis.com/v1beta/files/bsky123",
+            "mime_type": "video/mp4",
+            "video_duration_seconds": 94.6,
+            "bytes_uploaded": 36993735,
+        }
+        hls_ok = {
+            "is_vod": True,
+            "is_live": False,
+            "is_encrypted": False,
+            "is_fmp4": False,
+            "duration_seconds": 94.6,
+            "segment_urls": ["https://video.bsky.app/seg0.ts"],
+            "error": None,
+        }
+
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=True))), \
+             patch.object(bot_mod, "probe_hls_playlist", new=AsyncMock(return_value=hls_ok)), \
+             patch.object(bot_mod, "resolve_bluesky_blob_url", new=AsyncMock(return_value=pds_blob_url)) as mock_resolve, \
+             patch.object(bot_mod, "upload_gemini_file_from_url", new=AsyncMock(return_value=uploaded)) as mock_stream_up, \
+             patch.object(bot_mod, "delete_gemini_file", new=AsyncMock()) as mock_del, \
+             patch.object(bot_mod, "_fetch_image_from_url", new=AsyncMock()) as mock_thumb_dl, \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value="Chain links are forged in sequence.")) as mock_llm:
+            asyncio.run(self.bot.on_message(msg))
+
+        mock_thumb_dl.assert_not_called()
+        mock_resolve.assert_awaited_once()
+        mock_stream_up.assert_awaited_once()
+        sent_videos = mock_llm.call_args.kwargs.get("videos") or []
+        self.assertEqual(len(sent_videos), 1)
+        self.assertEqual(sent_videos[0]["gemini_file_uri"], uploaded["uri"])
+        self.assertEqual(sent_videos[0]["mime_type"], "video/mp4")
+        self.assertEqual(sent_videos[0]["duration_seconds"], 94.6)
+        mock_del.assert_awaited_once_with("files/bsky123")
+
+        # Fail-closed for live HLS stream before resolving/uploading
+        msg_live = _make_discord_message(311, f"what happens in this video? {bsky_post_url}", embeds=[bsky_embed], bot_user=self.bot.user)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=True))), \
+             patch.object(bot_mod, "probe_hls_playlist", new=AsyncMock(return_value={"is_live": True, "is_vod": False, "duration_seconds": 30.0, "error": None})), \
+             patch.object(bot_mod, "resolve_bluesky_blob_url", new=AsyncMock()) as mock_res_live, \
+             patch.object(bot_mod, "upload_gemini_file_from_url", new=AsyncMock()) as mock_up_live:
+            asyncio.run(self.bot.on_message(msg_live))
+        mock_res_live.assert_not_called()
+        mock_up_live.assert_not_called()
+        edits_live = " ".join(str(c.kwargs.get("content", "")) for c in msg_live._status_msg.edit.call_args_list)
+        self.assertIn("Live Stream Blocked", edits_live)
+
+        # Fail-closed for over-duration HLS stream (> 180s local max) before resolving/uploading
+        msg_long = _make_discord_message(312, f"what happens in this video? {bsky_post_url}", embeds=[bsky_embed], bot_user=self.bot.user)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=True))), \
+             patch.object(bot_mod, "probe_hls_playlist", new=AsyncMock(return_value={"is_live": False, "is_vod": True, "duration_seconds": 400.0, "error": None})), \
+             patch.object(bot_mod, "resolve_bluesky_blob_url", new=AsyncMock()) as mock_res_long, \
+             patch.object(bot_mod, "upload_gemini_file_from_url", new=AsyncMock()) as mock_up_long:
+            asyncio.run(self.bot.on_message(msg_long))
+        mock_res_long.assert_not_called()
+        mock_up_long.assert_not_called()
+        edits_long = " ".join(str(c.kwargs.get("content", "")) for c in msg_long._status_msg.edit.call_args_list)
+        self.assertIn("Video Too Long", edits_long)
+
+    def test_html_embed_video_rejected_cleanly(self):
+        fx_embed = SimpleNamespace(
+            type="video",
+            url="https://x.com/u/status/999999",
+            title="Video",
+            author=None,
+            description="",
+            thumbnail=SimpleNamespace(url="https://pbs.twimg.com/thumb.jpg", proxy_url=None),
+            image=None,
+            video=SimpleNamespace(url="https://d.fxtwitter.com/u/status/999999", proxy_url=None),
+            fields=[],
+            footer=None,
+            timestamp=None,
+        )
+        msg = _make_discord_message(315, "what happens in https://fxtwitter.com/u/status/999999", embeds=[fx_embed], bot_user=self.bot.user)
+
+        def _html_handler(method, url, **kwargs):
+            return _FakeAsyncResponse(
+                status=200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                chunks=[b"<html>player</html>"],
+            )
+
+        fake_aio = SimpleNamespace(
+            ClientTimeout=lambda total=None: SimpleNamespace(total=total),
+            ClientSession=lambda headers=None, timeout=None: _FakeClientSession(_html_handler),
+        )
+        with patch.object(bot_mod, "aiohttp", fake_aio), \
+             patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=True))), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock()) as mock_llm:
+            asyncio.run(self.bot.on_message(msg))
+        mock_llm.assert_not_called()
+        edits = " ".join(str(c.kwargs.get("content", "")) for c in msg._status_msg.edit.call_args_list)
+        self.assertIn("web page/player", edits)
+
+    def test_upload_gemini_file_from_url_chunked_streaming(self):
+        payload = b"A" * 1024 + b"B" * 1024 + b"C" * 452  # 2500 bytes
+        calls = []
+
+        def _stream_handler(method, url, **kwargs):
+            calls.append({
+                "method": method,
+                "url": url,
+                "headers": dict(kwargs.get("headers") or {}),
+                "data_len": len(kwargs.get("data")) if kwargs.get("data") is not None else None,
+            })
+            if method == "GET" and url == "https://pds.example/video":
+                return _FakeAsyncResponse(
+                    status=200,
+                    headers={"Content-Type": "video/mp4", "Content-Length": str(len(payload))},
+                    chunks=[payload[i:i + 500] for i in range(0, len(payload), 500)],
+                )
+            if method == "POST" and url == llm_client_gemini.GEMINI_FILES_UPLOAD_URL:
+                return _FakeAsyncResponse(
+                    status=200,
+                    headers={"X-Goog-Upload-URL": "https://upload.example/session-1"},
+                    text_body="{}",
+                )
+            if method == "POST" and url == "https://upload.example/session-1":
+                cmd = (kwargs.get("headers") or {}).get("X-Goog-Upload-Command")
+                if cmd == "upload, finalize":
+                    return _FakeAsyncResponse(
+                        status=200,
+                        text_body=json.dumps({
+                            "file": {
+                                "name": "files/chunked1",
+                                "uri": "https://generativelanguage.googleapis.com/v1beta/files/chunked1",
+                                "mimeType": "video/mp4",
+                                "state": "PROCESSING",
+                            }
+                        }),
+                    )
+                return _FakeAsyncResponse(status=200, text_body="{}")
+            if method == "GET" and url.endswith("/files/chunked1"):
+                return _FakeAsyncResponse(
+                    status=200,
+                    text_body=json.dumps({
+                        "file": {
+                            "name": "files/chunked1",
+                            "uri": "https://generativelanguage.googleapis.com/v1beta/files/chunked1",
+                            "mimeType": "video/mp4",
+                            "state": "ACTIVE",
+                            "videoMetadata": {"videoDuration": "94.6s"},
+                        }
+                    }),
+                )
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+        fake_aio = SimpleNamespace(
+            ClientTimeout=lambda total=None: SimpleNamespace(total=total),
+            ClientSession=lambda timeout=None: _FakeClientSession(_stream_handler),
+        )
+        with patch.object(llm_client_gemini, "aiohttp", fake_aio), \
+             patch.object(llm_client_gemini, "GEMINI_FILES_UPLOAD_CHUNK_SIZE", 1024), \
+             patch.object(llm_client_gemini.asyncio, "sleep", new=AsyncMock()):
+            res = asyncio.run(
+                llm_client_gemini.upload_gemini_file_from_url(
+                    "https://pds.example/video",
+                    mime_type="video/mp4",
+                    display_name="bluesky.mp4",
+                    max_size=10000,
+                    api_key="test-key",
+                )
+            )
+
+        self.assertEqual(res["name"], "files/chunked1")
+        self.assertEqual(res["video_duration_seconds"], 94.6)
+        self.assertEqual(res["bytes_uploaded"], 2500)
+
+        up_posts = [c for c in calls if c["method"] == "POST" and c["url"] == "https://upload.example/session-1"]
+        self.assertEqual(len(up_posts), 3)
+        self.assertEqual((up_posts[0]["headers"]["X-Goog-Upload-Offset"], up_posts[0]["data_len"], up_posts[0]["headers"]["X-Goog-Upload-Command"]), ("0", 1024, "upload"))
+        self.assertEqual((up_posts[1]["headers"]["X-Goog-Upload-Offset"], up_posts[1]["data_len"], up_posts[1]["headers"]["X-Goog-Upload-Command"]), ("1024", 1024, "upload"))
+        self.assertEqual((up_posts[2]["headers"]["X-Goog-Upload-Offset"], up_posts[2]["data_len"], up_posts[2]["headers"]["X-Goog-Upload-Command"]), ("2048", 452, "upload, finalize"))
+
+        # HTML response rejected immediately
+        def _html_src(method, url, **kwargs):
+            return _FakeAsyncResponse(status=200, headers={"Content-Type": "text/html"}, chunks=[b"<html>"])
+
+        fake_aio_html = SimpleNamespace(
+            ClientTimeout=lambda total=None: SimpleNamespace(total=total),
+            ClientSession=lambda timeout=None: _FakeClientSession(_html_src),
+        )
+        with patch.object(llm_client_gemini, "aiohttp", fake_aio_html):
+            with self.assertRaises(ValueError):
+                asyncio.run(llm_client_gemini.upload_gemini_file_from_url("https://pds.example/html", api_key="test-key"))
+
+        # Oversized stream rejected immediately
+        def _big_src(method, url, **kwargs):
+            if method == "POST" and url == llm_client_gemini.GEMINI_FILES_UPLOAD_URL:
+                return _FakeAsyncResponse(
+                    status=200,
+                    headers={"X-Goog-Upload-URL": "https://upload.example/session-big"},
+                    text_body="{}",
+                )
+            return _FakeAsyncResponse(status=200, headers={"Content-Type": "video/mp4"}, chunks=[b"X" * 600, b"Y" * 600])
+
+        fake_aio_big = SimpleNamespace(
+            ClientTimeout=lambda total=None: SimpleNamespace(total=total),
+            ClientSession=lambda timeout=None: _FakeClientSession(_big_src),
+        )
+        with patch.object(llm_client_gemini, "aiohttp", fake_aio_big):
+            with self.assertRaises(ValueError):
+                asyncio.run(llm_client_gemini.upload_gemini_file_from_url("https://pds.example/big", max_size=1000, api_key="test-key"))
+
 
 if __name__ == "__main__":
     unittest.main()

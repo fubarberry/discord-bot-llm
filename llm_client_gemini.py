@@ -18,6 +18,8 @@ from media_utils import (
     VIDEO_MODE_TRANSCRIPT_ONLY,
     VIDEO_MODE_OFF,
     INLINE_MEDIA_MAX_BYTES,
+    MAX_STREAMED_VIDEO_FILE_SIZE,
+    infer_video_mime,
     normalize_video_mode,
     parse_google_duration,
 )
@@ -33,6 +35,7 @@ GEMINI_GENERATE_CONTENT_API_URL_TEMPLATE = "https://generativelanguage.googleapi
 GEMINI_STREAM_GENERATE_CONTENT_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
 GEMINI_FILES_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
 GEMINI_FILES_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_FILES_UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024
 DEFAULT_VIDEO_REQUEST_TIMEOUT = 60.0
 MAX_SSE_LINE_BYTES = 16 * 1024 * 1024
 DEFAULT_GEMINI_IMAGE_MODEL = "gemini-nano-banana-3"
@@ -713,6 +716,20 @@ def model_supports_agentic_video(model_name: Optional[str]) -> bool:
     return False
 
 
+def _model_defaults_to_minimal_thinking(model_name: Optional[str]) -> bool:
+    """
+    Returns True for Gemini 3.x Flash-Lite models (e.g. gemini-3.5-flash-lite,
+    gemini-3.1-flash-lite) whose default thinkingLevel is 'minimal', which can
+    cause premature termination of Agentic Video Mode's internal process_media tool.
+    """
+    if not model_name or not isinstance(model_name, str):
+        return False
+    normalized = model_name.strip().lower()
+    if normalized.startswith("models/"):
+        normalized = normalized[len("models/"):]
+    return bool(re.match(r"^gemini-3(?:\.\d+)?-flash-lite", normalized))
+
+
 class _AgenticVideoUnsupportedError(Exception):
     """Raised when the selected model or API endpoint does not support AGENTIC video processing."""
 
@@ -723,6 +740,46 @@ class _AudioOnlyRejectedByApiError(Exception):
 
 class _TranscriptOnlyRejectedByApiError(Exception):
     """Raised when the API rejects transcript-only videoMetadata.contentLayers extraction."""
+
+
+async def _poll_gemini_file_until_active(
+    session: Any,
+    file_name: str,
+    file_uri: Optional[str],
+    state: str,
+    file_obj: Dict[str, Any],
+    clean_mime: str,
+    resolved_key: str,
+    deadline: float,
+) -> Dict[str, Any]:
+    """Polls a Gemini Files API resource until ACTIVE and returns normalized file metadata."""
+    poll_headers = {"x-goog-api-key": resolved_key}
+    while state in ("", "PROCESSING"):
+        if time.monotonic() >= deadline:
+            raise asyncio.TimeoutError(f"Timed out waiting for Gemini file '{file_name}' to process.")
+        await asyncio.sleep(2.0)
+        poll_url = f"{GEMINI_FILES_BASE_URL}/{file_name.lstrip('/')}"
+        async with session.get(poll_url, headers=poll_headers) as poll_resp:
+            poll_text = await poll_resp.text()
+            if poll_resp.status >= 400:
+                raise RuntimeError(f"Gemini Files status poll failed ({poll_resp.status}): {poll_text}")
+            poll_data = json.loads(poll_text) if poll_text else {}
+            file_obj = poll_data.get("file", poll_data) if isinstance(poll_data, dict) else {}
+            file_uri = file_obj.get("uri") or file_uri
+            state = str(file_obj.get("state") or "").upper()
+
+    if state == "FAILED":
+        err_detail = file_obj.get("error") or "File processing failed."
+        raise RuntimeError(f"Gemini Files processing failed for '{file_name}': {err_detail}")
+
+    video_meta = file_obj.get("videoMetadata") if isinstance(file_obj.get("videoMetadata"), dict) else {}
+    video_dur = parse_google_duration(video_meta.get("videoDuration"))
+    return {
+        "name": file_name,
+        "uri": file_uri,
+        "mime_type": file_obj.get("mimeType") or clean_mime,
+        "video_duration_seconds": video_dur,
+    }
 
 
 async def upload_gemini_file(
@@ -789,33 +846,166 @@ async def upload_gemini_file(
         if not file_name:
             raise RuntimeError("Gemini Files upload response missing file name.")
 
-        poll_headers = {"x-goog-api-key": resolved_key}
-        while state in ("", "PROCESSING"):
-            if time.monotonic() >= deadline:
-                raise asyncio.TimeoutError(f"Timed out waiting for Gemini file '{file_name}' to process.")
-            await asyncio.sleep(2.0)
-            poll_url = f"{GEMINI_FILES_BASE_URL}/{file_name.lstrip('/')}"
-            async with session.get(poll_url, headers=poll_headers) as poll_resp:
-                poll_text = await poll_resp.text()
-                if poll_resp.status >= 400:
-                    raise RuntimeError(f"Gemini Files status poll failed ({poll_resp.status}): {poll_text}")
-                poll_data = json.loads(poll_text) if poll_text else {}
-                file_obj = poll_data.get("file", poll_data) if isinstance(poll_data, dict) else {}
-                file_uri = file_obj.get("uri") or file_uri
-                state = str(file_obj.get("state") or "").upper()
+        return await _poll_gemini_file_until_active(
+            session=session,
+            file_name=file_name,
+            file_uri=file_uri,
+            state=state,
+            file_obj=file_obj,
+            clean_mime=clean_mime,
+            resolved_key=resolved_key,
+            deadline=deadline,
+        )
 
-        if state == "FAILED":
-            err_detail = file_obj.get("error") or "File processing failed."
-            raise RuntimeError(f"Gemini Files processing failed for '{file_name}': {err_detail}")
 
-        video_meta = file_obj.get("videoMetadata") if isinstance(file_obj.get("videoMetadata"), dict) else {}
-        video_dur = parse_google_duration(video_meta.get("videoDuration"))
-        return {
-            "name": file_name,
-            "uri": file_uri,
-            "mime_type": file_obj.get("mimeType") or clean_mime,
-            "video_duration_seconds": video_dur,
-        }
+async def upload_gemini_file_from_url(
+    source_url: str,
+    mime_type: str = "",
+    display_name: str = "media",
+    max_size: int = MAX_STREAMED_VIDEO_FILE_SIZE,
+    api_key: Optional[str] = None,
+    timeout: float = 180.0,
+    source_headers: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Streams media from source_url directly to the Gemini Files API in bounded
+    resumable chunks (default 8 MiB) to keep peak RAM low on hosts like Raspberry Pi 3.
+    Zero temporary disk writes.
+    """
+    resolved_key = api_key or os.getenv("GEMINI_API_KEY")
+    if not resolved_key:
+        raise RuntimeError("GEMINI_API_KEY is missing.")
+    if aiohttp is None:
+        raise RuntimeError("aiohttp is not installed.")
+    if not source_url or not isinstance(source_url, str):
+        raise ValueError("Source URL is missing.")
+
+    chunk_size = max(256 * 1024, int(GEMINI_FILES_UPLOAD_CHUNK_SIZE)) if GEMINI_FILES_UPLOAD_CHUNK_SIZE >= 256 * 1024 else int(GEMINI_FILES_UPLOAD_CHUNK_SIZE)
+    if chunk_size <= 0:
+        raise ValueError("GEMINI_FILES_UPLOAD_CHUNK_SIZE must be positive.")
+
+    safe_display = (display_name or "media")[:128]
+    deadline = time.monotonic() + max(10.0, float(timeout))
+    client_timeout = aiohttp.ClientTimeout(total=max(10.0, float(timeout)))
+
+    async with aiohttp.ClientSession(timeout=client_timeout) as session:
+        async with session.get(source_url, headers=source_headers or {}, allow_redirects=True) as src_resp:
+            if src_resp.status != 200:
+                raise RuntimeError(f"Source video download failed (HTTP {src_resp.status}).")
+            fetched_ct = src_resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if fetched_ct in ("text/html", "application/xhtml+xml", "application/json") or fetched_ct.startswith("image/"):
+                raise ValueError("Source link returned a web page or image instead of a downloadable video file.")
+
+            clean_mime = (
+                mime_type.split(";", 1)[0].strip()
+                if mime_type and mime_type.strip()
+                else infer_video_mime(fetched_ct, display_name)
+            )
+
+            cl_int: Optional[int] = None
+            cl_raw = src_resp.headers.get("Content-Length")
+            if cl_raw:
+                try:
+                    parsed_cl = int(cl_raw)
+                    if parsed_cl > max_size:
+                        raise ValueError(f"File exceeds the {max_size / (1024 * 1024):.0f}MB limit.")
+                    if parsed_cl > 0:
+                        cl_int = parsed_cl
+                except ValueError as ve:
+                    if "limit" in str(ve):
+                        raise
+
+            start_headers = {
+                "x-goog-api-key": resolved_key,
+                "X-Goog-Upload-Protocol": "resumable",
+                "X-Goog-Upload-Command": "start",
+                "X-Goog-Upload-Header-Content-Type": clean_mime,
+                "Content-Type": "application/json",
+            }
+            if cl_int is not None:
+                start_headers["X-Goog-Upload-Header-Content-Length"] = str(cl_int)
+
+            async with session.post(
+                GEMINI_FILES_UPLOAD_URL,
+                headers=start_headers,
+                json={"file": {"display_name": safe_display}},
+            ) as start_resp:
+                if start_resp.status >= 400:
+                    err_txt = await start_resp.text()
+                    raise RuntimeError(f"Gemini Files upload start failed ({start_resp.status}): {err_txt}")
+                upload_url = start_resp.headers.get("X-Goog-Upload-URL") or start_resp.headers.get("x-goog-upload-url")
+                if not upload_url:
+                    raise RuntimeError("Gemini Files upload start did not return X-Goog-Upload-URL.")
+
+            buf = bytearray()
+            offset = 0
+            total_read = 0
+
+            async def _flush_intermediate(payload: bytes) -> None:
+                nonlocal offset
+                up_headers = {
+                    "Content-Length": str(len(payload)),
+                    "X-Goog-Upload-Offset": str(offset),
+                    "X-Goog-Upload-Command": "upload",
+                }
+                async with session.post(upload_url, headers=up_headers, data=payload) as up_resp:
+                    if up_resp.status >= 400:
+                        err_txt = await up_resp.text()
+                        raise RuntimeError(f"Gemini Files chunk upload failed ({up_resp.status}): {err_txt}")
+                offset += len(payload)
+
+            async for piece in src_resp.content.iter_chunked(65536):
+                if not piece:
+                    continue
+                if total_read + len(piece) > max_size:
+                    raise ValueError(f"File exceeds the {max_size / (1024 * 1024):.0f}MB limit.")
+                while len(buf) >= chunk_size:
+                    to_send = bytes(buf[:chunk_size])
+                    del buf[:chunk_size]
+                    await _flush_intermediate(to_send)
+                buf.extend(piece)
+                total_read += len(piece)
+
+            if total_read == 0:
+                raise ValueError("Downloaded file was empty.")
+
+            while len(buf) > chunk_size:
+                to_send = bytes(buf[:chunk_size])
+                del buf[:chunk_size]
+                await _flush_intermediate(to_send)
+
+            final_payload = bytes(buf)
+            buf.clear()
+            fin_headers = {
+                "Content-Length": str(len(final_payload)),
+                "X-Goog-Upload-Offset": str(offset),
+                "X-Goog-Upload-Command": "upload, finalize",
+            }
+            async with session.post(upload_url, headers=fin_headers, data=final_payload) as fin_resp:
+                fin_text = await fin_resp.text()
+                if fin_resp.status >= 400:
+                    raise RuntimeError(f"Gemini Files upload finalize failed ({fin_resp.status}): {fin_text}")
+                fin_data = json.loads(fin_text) if fin_text else {}
+
+            file_obj = fin_data.get("file", fin_data) if isinstance(fin_data, dict) else {}
+            file_name = file_obj.get("name")
+            file_uri = file_obj.get("uri")
+            state = str(file_obj.get("state") or "").upper()
+            if not file_name:
+                raise RuntimeError("Gemini Files upload response missing file name.")
+
+            result = await _poll_gemini_file_until_active(
+                session=session,
+                file_name=file_name,
+                file_uri=file_uri,
+                state=state,
+                file_obj=file_obj,
+                clean_mime=clean_mime,
+                resolved_key=resolved_key,
+                deadline=deadline,
+            )
+            result["bytes_uploaded"] = total_read
+            return result
 
 
 async def delete_gemini_file(file_name: Optional[str], api_key: Optional[str] = None) -> None:
@@ -1143,10 +1333,18 @@ async def _execute_gemini_media_request(
     contents.append({"role": "user", "parts": user_parts})
 
     temp = 0.7 if temperature is None else temperature
+    gen_config: Dict[str, Any] = {"temperature": temp}
+    if (
+        has_videos
+        and effective_video_mode == VIDEO_MODE_AGENTIC
+        and _model_defaults_to_minimal_thinking(model_name)
+    ):
+        gen_config["thinkingConfig"] = {"thinkingLevel": "MEDIUM"}
+
     payload: Dict[str, Any] = {
         "contents": contents,
         "systemInstruction": {"parts": [{"text": system_prompt or ""}]},
-        "generationConfig": {"temperature": temp},
+        "generationConfig": gen_config,
     }
     if use_google_search:
         payload["tools"] = [{"googleSearch": {}}]

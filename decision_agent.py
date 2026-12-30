@@ -177,14 +177,16 @@ def format_media_context_summary(media_context: Optional[Dict[str, Any]]) -> str
                     snippets.append(f'Video "{lbl}" ({mode_lbl}): "{snip}"')
         if snippets:
             lines.append(
-                "- WARNING: The referenced/linked video(s) were ALREADY processed/cached. "
+                "- Note: A cached summary exists from an earlier analysis of the referenced/linked video(s). "
                 f"Cached summary snippet: {' | '.join(snippets)}. "
-                "Prefer video_processing=false if this summary already answers the user's request."
+                "Set video_processing=false ONLY if that summary already accurately and completely answers the user's question; "
+                "set video_processing=true if the user asks for details not covered or asks to re-analyze the video."
             )
         else:
             lines.append(
-                "- WARNING: The referenced/linked video(s) were ALREADY processed and summarized earlier in this conversation. "
-                "Prefer video_processing=false if the follow-up can be answered from existing context."
+                "- Note: The referenced/linked video(s) were already processed earlier in this conversation. "
+                "Set video_processing=false ONLY if existing conversation context already accurately and completely answers "
+                "the user's question; set video_processing=true if the user asks for details not covered or asks to re-analyze the video."
             )
 
     already_aud = media_context.get("already_processed_audio")
@@ -566,7 +568,8 @@ def _build_decision_system_prompt(
         "linked, forwarded, or replied-to images (e.g., describing the image, reading text/screenshots, answering "
         '"what is this?" or "is this real?", or when a bare image/media message is sent with no text). '
         "false if the message is unrelated text chat (even if replying to a message that happened to contain an "
-        "image or link preview, or if the URL is a regular non-image text webpage).\n"
+        "image or link preview, or if the URL is a regular non-image text webpage), and false for video/YouTube "
+        "links or their link-preview thumbnails (those are handled by video_processing, not image_processing).\n"
         if has_media
         else "- image_processing: MUST be false because no image or media candidates are present.\n"
     )
@@ -595,18 +598,20 @@ def _build_decision_system_prompt(
 
     if has_video and allow_video:
         already_vid = (
-            " WARNING: The referenced/linked video was ALREADY summarized/processed in recent history; "
-            "return false if the follow-up can be answered from existing conversation context without re-processing the video."
+            " Note: A prior/cached summary exists for the referenced/linked video(s); "
+            "return false ONLY if that summary already accurately and completely answers the user's question, "
+            "and return true if the user asks for details not covered or asks to re-analyze the video."
             if video_already_processed
             else ""
         )
         extra_rules += (
-            "- video_processing: true ONLY if the user asks to watch, summarize, explain, transcribe, fact-check, "
-            "or answer questions about an attached/linked/replied-to video or YouTube link (or sent a bare "
-            "video/YouTube link mentioning the bot with no text AND it was not already processed in history). "
+            "- video_processing: true if the user asks what happens in, or asks to watch, summarize, describe, "
+            "explain, transcribe, fact-check, or answer questions about an attached/linked/replied-to video or "
+            "YouTube link (or sent a bare video/YouTube link mentioning the bot with no text AND it was not already "
+            "processed in history, or when a prior/cached summary is incomplete or does not answer the user's question). "
             "false for casual/unrelated chat, mentioning a link without asking the bot to watch/analyze it, "
-            "or when the video was ALREADY summarized/processed in recent conversation history and the follow-up "
-            f"can be answered from existing context without re-processing the video.{already_vid}\n"
+            "or follow-ups completely and accurately answered by existing context/cache."
+            f"{already_vid}\n"
         )
         schema_fields.append('"video_processing": true/false')
         if ask_video_mode:
@@ -699,16 +704,17 @@ def _build_decisions_api_questions(
             "type": "noul",
             "instructions": (
                 "Does answering the user's message require inspecting or analyzing attached, embedded, "
-                "linked, forwarded, or replied-to images or visual media?"
+                "linked, forwarded, or replied-to images or screenshots?"
             ),
             "criteria": {
                 "true_description": (
-                    "The user asks to describe, read, identify, explain, or fact-check an image/screenshot/media, "
-                    "asks 'what is this?' or 'is this real?', or sent a bare image/media message with no text."
+                    "The user asks to describe, read, identify, explain, or fact-check an image or screenshot, "
+                    "asks 'what is this?' or 'is this real?', or sent a bare image message with no text."
                 ),
                 "false_description": (
                     "Unrelated text chat that does not depend on inspecting any image, "
-                    "even if replying to a message that happened to contain an image or a regular non-image webpage link."
+                    "even if replying to a message that happened to contain an image or a regular non-image webpage link; "
+                    "false for video/YouTube links or their link-preview thumbnails (those are handled by video_processing, not image_processing)."
                 ),
             },
         }
@@ -740,7 +746,8 @@ def _build_decisions_api_questions(
 
     if has_video and allow_video:
         vid_note = (
-            " NOTE: This video was ALREADY processed/summarized earlier in the conversation."
+            " Note: A prior/cached summary already exists for the referenced/linked video(s); "
+            "answer true if the user asks for details not covered or asks to re-analyze the video."
             if video_already_processed
             else ""
         )
@@ -748,18 +755,18 @@ def _build_decisions_api_questions(
             "type": "noul",
             "instructions": (
                 "Does answering the user's message require processing an attached, linked, or replied-to "
-                f"video or YouTube link (which incurs significant API cost)?{vid_note}"
+                f"video or YouTube link?{vid_note}"
             ),
             "criteria": {
                 "true_description": (
-                    "The user asks to watch, summarize, explain, transcribe, fact-check, or answer questions "
-                    "about an attached/linked/replied-to video or YouTube link, or sent a bare video/YouTube link "
-                    "mentioning the bot with no text AND it was not already processed in history."
+                    "The user asks what happens in, or asks to watch, summarize, describe, explain, transcribe, "
+                    "fact-check, or answer questions about an attached/linked/replied-to video or YouTube link "
+                    "(or when a prior/cached summary is incomplete or does not answer the user's question), "
+                    "or sent a bare video/YouTube link mentioning the bot with no text AND it was not already processed in history."
                 ),
                 "false_description": (
                     "Casual/unrelated chat, mentioning a link without asking the bot to watch/analyze it, "
-                    "OR the video was ALREADY summarized/processed in recent conversation history and the follow-up "
-                    "can be answered from existing context without re-processing the video."
+                    "OR a follow-up completely and accurately answered by existing context/cache without re-processing the video."
                 ),
             },
         }

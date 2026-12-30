@@ -22,6 +22,7 @@ from llm_client_gemini import (
     generate_gemini_image,
     model_supports_agentic_video,
     upload_gemini_file,
+    upload_gemini_file_from_url,
     delete_gemini_file,
     DEFAULT_GEMINI_IMAGE_MODEL,
     MAX_IMAGE_GENERATION_SIZE,
@@ -38,6 +39,7 @@ from media_utils import (
     VALID_VIDEO_MODES,
     MAX_AUDIO_FILE_SIZE,
     MAX_VIDEO_FILE_SIZE,
+    MAX_STREAMED_VIDEO_FILE_SIZE,
     MAX_VIDEOS_PER_REQUEST,
     MAX_AUDIO_PER_REQUEST,
     DEFAULT_LOCAL_VIDEO_MAX_DURATION,
@@ -50,6 +52,7 @@ from media_utils import (
     MAX_MEDIA_CACHE_ENTRIES,
     MAX_CACHED_SUMMARY_CHARS,
     MAX_GLOBAL_CONCURRENT_MEDIA,
+    HLS_MIME_TYPES,
     normalize_video_mode,
     resolve_downgraded_video_mode,
     format_video_mode,
@@ -59,14 +62,21 @@ from media_utils import (
     is_video_attachment,
     infer_audio_mime,
     infer_video_mime,
+    video_mime_to_extension,
     extract_youtube_video_id,
     is_youtube_url,
     canonicalize_youtube_url,
     is_direct_video_url,
     is_direct_audio_url,
+    is_hls_playlist_url,
+    is_candidate_embed_video_url,
+    parse_bluesky_video_url,
     build_media_dedup_key,
     probe_local_media_duration,
     probe_youtube_metadata,
+    probe_hls_playlist,
+    download_fmp4_hls_bytes,
+    resolve_bluesky_blob_url,
 )
 from search_agent import consolidate_source_citations
 from pricing import build_api_call_record, format_usd, summarize_request_cost
@@ -85,6 +95,7 @@ from typing import List, Dict, Optional, Any, Tuple, Set
 import random
 import re
 import os
+import urllib.parse
 import aiohttp
 
 # Stub-safe base class for interactive Discord Views (offline test stubs may omit discord.ui)
@@ -508,10 +519,90 @@ def _is_youtube_thumbnail_url(url: Optional[str]) -> bool:
     return "ytimg.com/" in lowered or "img.youtube.com/" in lowered
 
 
+def _is_cacheable_media_response(text: Optional[str]) -> bool:
+    """Returns False for empty, error, or leaked internal tool-call (`process_media`) media responses."""
+    if not text or not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped.startswith(("⚠️", "🚫", "❌", "⏳", "💸")):
+        return False
+    if re.search(r"\bprocess_media\b", stripped, re.IGNORECASE):
+        return False
+    return True
+
+
+def _classify_embed_video(embed: Any) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Classifies a Discord embed as ('youtube', url), ('video', url), or (None, None).
+    Handles YouTube URLs, direct video URLs, HLS (.m3u8) playlists, and extensionless
+    playable social proxy embeds (excluding gifv and known HTML iframe players).
+    """
+    emb_type = _clean_str(_get_attr_or_key(embed, "type")).lower()
+    emb_url = _clean_str(_get_attr_or_key(embed, "url"))
+    vid_obj = _get_attr_or_key(embed, "video")
+    vid_url = ""
+    if vid_obj is not None:
+        vid_url = _clean_str(_get_attr_or_key(vid_obj, "url")) or _clean_str(_get_attr_or_key(vid_obj, "proxy_url"))
+
+    if emb_url and is_youtube_url(emb_url):
+        return ("youtube", canonicalize_youtube_url(emb_url) or emb_url)
+    if vid_url and is_youtube_url(vid_url):
+        return ("youtube", canonicalize_youtube_url(vid_url) or vid_url)
+    if emb_type == "gifv":
+        return (None, None)
+    if emb_url and (is_direct_video_url(emb_url) or is_hls_playlist_url(emb_url)):
+        return ("video", emb_url)
+    if vid_url and is_candidate_embed_video_url(vid_url, emb_type):
+        return ("video", vid_url)
+    return (None, None)
+
+
+def _normalize_page_url(url: str) -> Tuple[str, str]:
+    cleaned = (url or "").strip().strip("<>").rstrip(".,;:!?)").split("#", 1)[0].rstrip("/")
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception:
+        return (cleaned.lower(), "")
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = (parsed.path or "").rstrip("/")
+    norm_full = f"{scheme}://{netloc}{path}"
+    if parsed.query:
+        norm_full = f"{norm_full}?{parsed.query}"
+    return (norm_full, path)
+
+
+def _url_matches_video_embed_page(url: str, page_urls: List[str]) -> bool:
+    """Returns True if url matches a video embed's page URL (exact or same multi-segment path across proxy domains)."""
+    if not url or not page_urls:
+        return False
+    norm_u, path_u = _normalize_page_url(url)
+    path_u_stripped = path_u.strip("/")
+    for page_u in page_urls:
+        if not page_u:
+            continue
+        norm_p, path_p = _normalize_page_url(page_u)
+        if norm_u and norm_u == norm_p:
+            return True
+        path_p_stripped = path_p.strip("/")
+        if (
+            path_u_stripped
+            and path_u_stripped == path_p_stripped
+            and len(path_u_stripped) >= 4
+            and "/" in path_u_stripped
+        ):
+            return True
+    return False
+
+
 async def _fetch_media_bytes_from_url(
     url: str,
     max_size: int,
     timeout: float = 20.0,
+    *,
+    reject_non_video_html: bool = False,
 ) -> Tuple[Optional[bytes], str, Optional[str]]:
     """
     Streams bytes from a URL with a hard max_size byte cap to prevent OOM.
@@ -524,10 +615,18 @@ async def _fetch_media_bytes_from_url(
                 if resp.status != 200:
                     return None, "", f"HTTP {resp.status}"
                 ct = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                if reject_non_video_html:
+                    if ct in HLS_MIME_TYPES:
+                        return None, ct, "__HLS_PLAYLIST__"
+                    if ct in ("text/html", "application/xhtml+xml", "application/json") or ct.startswith("image/"):
+                        return None, ct, "This link embeds a web page/player instead of a downloadable video file."
                 cl_raw = resp.headers.get("Content-Length")
                 if cl_raw:
                     try:
-                        if int(cl_raw) > max_size:
+                        cl_val = int(cl_raw)
+                        if cl_val > max_size:
+                            if reject_non_video_html and ct.startswith("video/") and cl_val <= MAX_STREAMED_VIDEO_FILE_SIZE:
+                                return None, ct, "__STREAM_LARGE_VIDEO__"
                             mb_limit = max_size / (1024 * 1024)
                             return None, ct, f"File exceeds the {mb_limit:.0f}MB limit."
                     except ValueError:
@@ -625,8 +724,8 @@ async def _extract_images_from_source(
     if len(current_images) < max_images and isinstance(embeds, (list, tuple)) and embeds:
         for embed in embeds:
             if skip_youtube_thumbnails:
-                emb_url = _clean_str(_get_attr_or_key(embed, "url"))
-                if emb_url and is_youtube_url(emb_url):
+                vid_kind, _ = _classify_embed_video(embed)
+                if vid_kind is not None:
                     continue
             urls_to_try: List[str] = []
             for key in ("image", "thumbnail", "video"):
@@ -636,10 +735,10 @@ async def _extract_images_from_source(
                 proxy_url = _get_attr_or_key(media_obj, "proxy_url")
                 direct_url = _get_attr_or_key(media_obj, "url")
                 if isinstance(proxy_url, str) and proxy_url:
-                    if not (skip_youtube_thumbnails and _is_youtube_thumbnail_url(proxy_url)):
+                    if not (skip_youtube_thumbnails and (_is_youtube_thumbnail_url(proxy_url) or is_direct_video_url(proxy_url) or is_hls_playlist_url(proxy_url))):
                         urls_to_try.append(proxy_url)
                 if isinstance(direct_url, str) and direct_url and direct_url != proxy_url:
-                    if not (skip_youtube_thumbnails and _is_youtube_thumbnail_url(direct_url)):
+                    if not (skip_youtube_thumbnails and (_is_youtube_thumbnail_url(direct_url) or is_direct_video_url(direct_url) or is_hls_playlist_url(direct_url))):
                         urls_to_try.append(direct_url)
 
             for u in urls_to_try:
@@ -660,7 +759,12 @@ async def _extract_images_from_source(
             clean_u = re.sub(r'[.,;:!?)]+$', '', raw_u)
             if not clean_u or clean_u in seen_urls:
                 continue
-            if skip_youtube_thumbnails and (is_youtube_url(clean_u) or _is_youtube_thumbnail_url(clean_u)):
+            if skip_youtube_thumbnails and (
+                is_youtube_url(clean_u)
+                or _is_youtube_thumbnail_url(clean_u)
+                or is_direct_video_url(clean_u)
+                or is_hls_playlist_url(clean_u)
+            ):
                 continue
             seen_urls.add(clean_u)
             img = await _fetch_image_from_url(clean_u)
@@ -724,6 +828,7 @@ def _inspect_source_media(
     video_attachments: List[str] = []
     youtube_urls: List[str] = []
     video_urls: List[str] = []
+    video_embed_page_urls: List[str] = []
     audio_urls: List[str] = []
     embed_descriptions: List[str] = []
     urls: List[str] = []
@@ -791,15 +896,26 @@ def _inspect_source_media(
 
     if isinstance(embeds, (list, tuple)):
         for emb in embeds:
-            emb_type = _clean_str(_get_attr_or_key(emb, "type")).lower()
+            is_video_embed = False
             emb_url = _clean_str(_get_attr_or_key(emb, "url"))
-            if emb_url and is_youtube_url(emb_url):
-                yt_id = extract_youtube_video_id(emb_url)
-                canon = canonicalize_youtube_url(emb_url)
+            vid_kind, detected_vid_url = _classify_embed_video(emb)
+            if vid_kind == "youtube" and detected_vid_url:
+                is_video_embed = True
+                yt_id = extract_youtube_video_id(detected_vid_url)
+                canon = canonicalize_youtube_url(detected_vid_url)
                 if yt_id and canon and yt_id not in seen_yt_ids:
                     seen_yt_ids.add(yt_id)
                     youtube_urls.append(canon)
                     _add_unique_key(video_keys, build_media_dedup_key("video", youtube_id=yt_id))
+            elif vid_kind == "video" and detected_vid_url:
+                is_video_embed = True
+                if detected_vid_url not in seen_vid_urls:
+                    seen_vid_urls.add(detected_vid_url)
+                    video_urls.append(detected_vid_url)
+                    _add_unique_key(video_keys, build_media_dedup_key("video", url=detected_vid_url))
+
+            if is_video_embed and emb_url and emb_url not in video_embed_page_urls:
+                video_embed_page_urls.append(emb_url)
 
             has_media = False
             for key in ("image", "thumbnail", "video"):
@@ -812,7 +928,7 @@ def _inspect_source_media(
                     if isinstance(getattr(media_obj, "url", None), str) or isinstance(getattr(media_obj, "proxy_url", None), str):
                         has_media = True
                         break
-            if has_media:
+            if has_media and not is_video_embed:
                 label = (
                     _clean_str(_get_attr_or_key(emb, "title"))
                     or _clean_str(_get_attr_or_key(_get_attr_or_key(emb, "author"), "name"))
@@ -820,15 +936,6 @@ def _inspect_source_media(
                     or "media embed"
                 )
                 embed_descriptions.append(label)
-
-            # Recognize direct video embed URLs excluding gifv (Tenor/Giphy) and YouTube (handled above)
-            if emb_type != "gifv":
-                vid_obj = _get_attr_or_key(emb, "video")
-                vid_url = _clean_str(_get_attr_or_key(vid_obj, "url")) if vid_obj is not None else ""
-                if vid_url and not is_youtube_url(vid_url) and is_direct_video_url(vid_url) and vid_url not in seen_vid_urls:
-                    seen_vid_urls.add(vid_url)
-                    video_urls.append(vid_url)
-                    _add_unique_key(video_keys, build_media_dedup_key("video", url=vid_url))
 
     if isinstance(content, str) and content:
         for raw_u in re.findall(r'https?://[^\s<>"\'`]+', content):
@@ -844,7 +951,7 @@ def _inspect_source_media(
                     seen_yt_ids.add(yt_id)
                     youtube_urls.append(canon)
                     _add_unique_key(video_keys, build_media_dedup_key("video", youtube_id=yt_id))
-            elif is_direct_video_url(clean_u):
+            elif is_direct_video_url(clean_u) or is_hls_playlist_url(clean_u):
                 if clean_u not in seen_vid_urls:
                     seen_vid_urls.add(clean_u)
                     video_urls.append(clean_u)
@@ -861,6 +968,7 @@ def _inspect_source_media(
         "video_attachments": video_attachments,
         "youtube_urls": youtube_urls,
         "video_urls": video_urls,
+        "video_embed_page_urls": video_embed_page_urls,
         "audio_urls": audio_urls,
         "embeds": embed_descriptions,
         "urls": urls,
@@ -881,6 +989,7 @@ def _inspect_message_media(msg: Any, extra_embeds: Optional[List[Any]] = None) -
             "video_attachments": [],
             "youtube_urls": [],
             "video_urls": [],
+            "video_embed_page_urls": [],
             "audio_urls": [],
             "embeds": [],
             "urls": [],
@@ -907,6 +1016,7 @@ def _inspect_message_media(msg: Any, extra_embeds: Optional[List[Any]] = None) -
     snap_vid_count = 0
     snap_emb_count = 0
     snap_url_count = 0
+    snap_non_media_url_count = 0
     all_video_keys = list(direct["video_keys"])
     all_audio_keys = list(direct["audio_keys"])
 
@@ -918,6 +1028,16 @@ def _inspect_message_media(msg: Any, extra_embeds: Optional[List[Any]] = None) -
         snap_vid_count += len(snap_info["video_attachments"]) + len(snap_info["youtube_urls"]) + len(snap_info["video_urls"])
         snap_emb_count += len(snap_info["embeds"])
         snap_url_count += len(snap_info["urls"])
+        snap_page_urls = snap_info["video_embed_page_urls"]
+        snap_non_media_url_count += len([
+            u for u in snap_info["urls"]
+            if (
+                u not in snap_info["video_urls"]
+                and u not in snap_info["audio_urls"]
+                and not is_youtube_url(u)
+                and not _url_matches_video_embed_page(u, snap_page_urls)
+            )
+        ])
         for k in snap_info["video_keys"]:
             if k not in all_video_keys:
                 all_video_keys.append(k)
@@ -926,9 +1046,15 @@ def _inspect_message_media(msg: Any, extra_embeds: Optional[List[Any]] = None) -
                 all_audio_keys.append(k)
 
     snap_has_media = (snap_att_count + snap_aud_count + snap_vid_count + snap_emb_count + snap_url_count) > 0
+    direct_page_urls = direct["video_embed_page_urls"]
     non_media_urls = [
         u for u in direct["urls"]
-        if u not in direct["video_urls"] and u not in direct["audio_urls"] and not is_youtube_url(u)
+        if (
+            u not in direct["video_urls"]
+            and u not in direct["audio_urls"]
+            and not is_youtube_url(u)
+            and not _url_matches_video_embed_page(u, direct_page_urls)
+        )
     ]
     has_image_media = bool(
         direct["image_attachments"]
@@ -936,7 +1062,7 @@ def _inspect_message_media(msg: Any, extra_embeds: Optional[List[Any]] = None) -
         or non_media_urls
         or snap_att_count > 0
         or snap_emb_count > 0
-        or snap_url_count > 0
+        or snap_non_media_url_count > 0
     )
     has_audio_media = bool(direct["audio_attachments"] or direct["audio_urls"] or snap_aud_count > 0)
     has_video_media = bool(
@@ -953,6 +1079,7 @@ def _inspect_message_media(msg: Any, extra_embeds: Optional[List[Any]] = None) -
         "video_attachments": direct["video_attachments"],
         "youtube_urls": direct["youtube_urls"],
         "video_urls": direct["video_urls"],
+        "video_embed_page_urls": direct_page_urls,
         "audio_urls": direct["audio_urls"],
         "embeds": direct["embeds"],
         "urls": direct["urls"],
@@ -2565,7 +2692,7 @@ class LLMBot(commands.Bot):
         mode: Optional[str] = None,
     ) -> None:
         """Caches full-item media analysis summaries by dedup_key (skips clipped windows)."""
-        if not items or not summary_text or not isinstance(summary_text, str):
+        if not items or not _is_cacheable_media_response(summary_text):
             return
         clean_summary = summary_text.strip()
         if not clean_summary:
@@ -2942,7 +3069,152 @@ class LLMBot(commands.Bot):
                     video_items.append(vid_entry)
                     break
 
-            # 3. Direct video URLs (current message first, then referenced)
+            # 3. Direct video URLs, HLS (.m3u8) streams, and playable social video embeds (current message first, then referenced)
+            def _derive_video_filename(src_url: str, content_type: str) -> str:
+                raw_name = os.path.basename(urllib.parse.urlparse(src_url).path or "")
+                ext = os.path.splitext(raw_name)[1].lower()
+                mime_guess = infer_video_mime(content_type, raw_name)
+                if raw_name and ext and is_direct_video_url(f"https://example.com/{raw_name}"):
+                    return raw_name
+                base_name = raw_name or "video"
+                return f"{base_name}{video_mime_to_extension(mime_guess)}"
+
+            async def _prepare_hls_video(hls_url: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+                hls_meta = await probe_hls_playlist(hls_url)
+                if hls_meta.get("error"):
+                    return None, f"⚠️ **Video Error**: Could not inspect embedded video stream ({hls_meta['error']})."
+                if hls_meta.get("is_live"):
+                    return None, "🚫 **Live Stream Blocked**: Live video streams cannot be processed to prevent runaway API costs."
+                dur_sec = hls_meta.get("duration_seconds")
+                if dur_sec is None or float(dur_sec) <= 0:
+                    return (
+                        None,
+                        "⚠️ **Video Rejected**: Could not verify the duration of this embedded video. "
+                        "To protect API credits, videos with unknown duration are not processed.",
+                    )
+                clip, clip_err = _validate_video_duration_and_clip(
+                    float(dur_sec),
+                    self.video_local_max_duration,
+                    "This embedded video",
+                )
+                if clip_err:
+                    return None, clip_err
+
+                dedup_key = build_media_dedup_key("video", url=hls_url)
+                bsky_ids = parse_bluesky_video_url(hls_url)
+                if bsky_ids is not None:
+                    did, cid = bsky_ids
+                    blob_url = await resolve_bluesky_blob_url(did, cid)
+                    if blob_url:
+                        bsky_fn = f"bluesky_{cid[:12]}.mp4"
+                        try:
+                            uploaded = await upload_gemini_file_from_url(
+                                blob_url,
+                                mime_type="video/mp4",
+                                display_name=bsky_fn,
+                                max_size=MAX_STREAMED_VIDEO_FILE_SIZE,
+                                source_headers={"User-Agent": BROWSER_USER_AGENT},
+                            )
+                            up_name = uploaded.get("name")
+                            if up_name:
+                                temp_gemini_files.append(up_name)
+                            if not uploaded.get("uri"):
+                                return None, f"⚠️ **Video Error**: Gemini upload did not return a URI for `{bsky_fn}`."
+                            item: Dict[str, Any] = {
+                                "gemini_file_uri": uploaded["uri"],
+                                "gemini_file_name": up_name,
+                                "mime_type": uploaded.get("mime_type") or "video/mp4",
+                                "filename": bsky_fn,
+                                "label": f"Bluesky video ({format_duration(float(dur_sec))})",
+                                "is_youtube": False,
+                                "source_url": hls_url,
+                                "dedup_key": dedup_key,
+                                "duration_seconds": float(dur_sec),
+                                "max_duration_seconds": self.video_local_max_duration,
+                            }
+                            if clip is not None:
+                                item["clip_start_seconds"] = clip[0]
+                                item["clip_end_seconds"] = clip[1]
+                                item["clipped_duration_seconds"] = float(clip[1] - clip[0])
+                            return item, None
+                        except Exception as bsky_err:
+                            if not hls_meta.get("is_fmp4"):
+                                return None, f"⚠️ **Video Error**: Could not fetch Bluesky video ({bsky_err})."
+
+                if hls_meta.get("is_fmp4") and not hls_meta.get("is_encrypted") and hls_meta.get("segment_urls"):
+                    fmp4_bytes, dl_err = await download_fmp4_hls_bytes(hls_meta, max_size=MAX_VIDEO_FILE_SIZE)
+                    if dl_err or not fmp4_bytes:
+                        return None, f"⚠️ **Video Error**: {dl_err or 'Could not download fMP4 stream.'}"
+                    return await _probe_and_prepare_local_video(
+                        fmp4_bytes,
+                        "video/mp4",
+                        "embedded_video.mp4",
+                        float(dur_sec),
+                        dedup_key,
+                        source_url=hls_url,
+                    )
+
+                return (
+                    None,
+                    "⚠️ **Unsupported HLS Video Stream**: This embedded video uses an encrypted or segmented "
+                    "MPEG-TS stream that cannot be remuxed without ffmpeg (YouTube, Bluesky, fMP4 HLS, and "
+                    "direct MP4/WebM embeds are supported).",
+                )
+
+            async def _prepare_streamed_large_video(
+                vid_url: str,
+                fetched_ct: str,
+                fn: str,
+                dedup_key: str,
+            ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+                mime = infer_video_mime(fetched_ct, fn)
+                try:
+                    uploaded = await upload_gemini_file_from_url(
+                        vid_url,
+                        mime_type=mime,
+                        display_name=fn,
+                        max_size=MAX_STREAMED_VIDEO_FILE_SIZE,
+                        source_headers={"User-Agent": BROWSER_USER_AGENT},
+                    )
+                except Exception as stream_err:
+                    return None, f"⚠️ **Video Error**: Could not stream video `{fn}` ({stream_err})."
+                up_name = uploaded.get("name")
+                if up_name:
+                    temp_gemini_files.append(up_name)
+                dur_sec = uploaded.get("video_duration_seconds")
+                if dur_sec is None:
+                    return (
+                        None,
+                        f"⚠️ **Video Rejected**: Could not verify the duration of `{fn}`. "
+                        "To protect API credits, videos with unknown duration are not processed.",
+                    )
+                clip, clip_err = _validate_video_duration_and_clip(
+                    float(dur_sec),
+                    self.video_local_max_duration,
+                    f"`{fn}`",
+                )
+                if clip_err:
+                    return None, clip_err
+                if not uploaded.get("uri"):
+                    return None, f"⚠️ **Video Error**: Gemini upload did not return a URI for `{fn}`."
+                item: Dict[str, Any] = {
+                    "gemini_file_uri": uploaded["uri"],
+                    "gemini_file_name": up_name,
+                    "mime_type": uploaded.get("mime_type") or mime,
+                    "filename": fn,
+                    "label": fn,
+                    "is_youtube": False,
+                    "source_url": vid_url,
+                    "dedup_key": dedup_key,
+                    "duration_seconds": float(dur_sec),
+                    "max_duration_seconds": self.video_local_max_duration,
+                }
+                if clip is not None:
+                    item["clip_start_seconds"] = clip[0]
+                    item["clip_end_seconds"] = clip[1]
+                    item["clipped_duration_seconds"] = float(clip[1] - clip[0])
+                return item, None
+
             if len(video_items) < MAX_VIDEOS_PER_REQUEST:
                 candidate_vid_urls = (
                     list(curr_media_info.get("video_urls") or [])
@@ -2954,15 +3226,30 @@ class LLMBot(commands.Bot):
                     if not vid_url or vid_url in seen_vid_urls:
                         continue
                     seen_vid_urls.add(vid_url)
-                    data, fetched_ct, err = await _fetch_media_bytes_from_url(vid_url, max_size=MAX_VIDEO_FILE_SIZE)
-                    if err or not data:
-                        return await _fail(f"⚠️ **Video Error**: {err or 'Could not download video URL.'}")
-                    fn = os.path.basename(urllib.parse.urlparse(vid_url).path) or "video.mp4" if "urllib" in globals() else (vid_url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1] or "video.mp4")
-                    mime = infer_video_mime(fetched_ct, fn)
                     dedup_key = build_media_dedup_key("video", url=vid_url)
-                    item, v_err = await _probe_and_prepare_local_video(data, mime, fn, None, dedup_key, source_url=vid_url)
+                    if is_hls_playlist_url(vid_url):
+                        item, v_err = await _prepare_hls_video(vid_url)
+                    else:
+                        data, fetched_ct, err = await _fetch_media_bytes_from_url(
+                            vid_url,
+                            max_size=MAX_VIDEO_FILE_SIZE,
+                            reject_non_video_html=True,
+                        )
+                        if err == "__HLS_PLAYLIST__":
+                            item, v_err = await _prepare_hls_video(vid_url)
+                        elif err == "__STREAM_LARGE_VIDEO__":
+                            fn = _derive_video_filename(vid_url, fetched_ct)
+                            item, v_err = await _prepare_streamed_large_video(vid_url, fetched_ct, fn, dedup_key)
+                        elif err or not data:
+                            return await _fail(f"⚠️ **Video Error**: {err or 'Could not download video URL.'}")
+                        elif data[:64].lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U"):
+                            item, v_err = await _prepare_hls_video(vid_url)
+                        else:
+                            fn = _derive_video_filename(vid_url, fetched_ct)
+                            mime = infer_video_mime(fetched_ct, fn)
+                            item, v_err = await _probe_and_prepare_local_video(data, mime, fn, None, dedup_key, source_url=vid_url)
                     if v_err or not item:
-                        return await _fail(v_err or f"⚠️ Could not process video `{fn}`.")
+                        return await _fail(v_err or "⚠️ Could not process video.")
                     video_items.append(item)
                     break
 
@@ -3306,16 +3593,19 @@ class LLMBot(commands.Bot):
             self.message_history[channel_id] = history[-(self.max_history * 2):]
 
         # Record quota, cooldown, summary cache, and processed-media dedup history ONLY after successful non-error delivery
+        cacheable_media_resp = _is_cacheable_media_response(llm_response)
         if videos or audio:
             self.record_user_media_cooldown(author_id)
         if videos:
             self.record_user_media_usage(author_id, "video", count=len(videos))
-            self.record_processed_media(channel_id, videos, kind="video", mode=actual_video_mode)
-            self.cache_media_result(videos, kind="video", summary_text=llm_response, prompt=prompt, mode=actual_video_mode)
+            if cacheable_media_resp:
+                self.record_processed_media(channel_id, videos, kind="video", mode=actual_video_mode)
+                self.cache_media_result(videos, kind="video", summary_text=llm_response, prompt=prompt, mode=actual_video_mode)
         if audio:
             self.record_user_media_usage(author_id, "audio", count=len(audio))
-            self.record_processed_media(channel_id, audio, kind="audio")
-            self.cache_media_result(audio, kind="audio", summary_text=llm_response, prompt=prompt)
+            if cacheable_media_resp:
+                self.record_processed_media(channel_id, audio, kind="audio")
+                self.cache_media_result(audio, kind="audio", summary_text=llm_response, prompt=prompt)
 
         # Determine profile picture and username for current prompt
         profile = self.get_prompt_profile(current_prompt_name)
@@ -4250,13 +4540,15 @@ class LLMBot(commands.Bot):
                     for u in (list(curr_media_info.get("video_urls") or []))
                     if u
                 }
+                vid_page_urls = list(curr_media_info.get("video_embed_page_urls") or [])
                 aud_url_set = {
                     re.sub(r'[.,;:!?)]+$', '', u)
                     for u in (list(curr_media_info.get("audio_urls") or []))
                     if u
                 }
                 bare_video_prompt = (not raw_words) or all(
-                    is_youtube_url(w) or w in vid_url_set for w in raw_words
+                    is_youtube_url(w) or w in vid_url_set or _url_matches_video_embed_page(w, vid_page_urls)
+                    for w in raw_words
                 )
                 bare_audio_prompt = (not raw_words) or all(w in aud_url_set for w in raw_words)
 
@@ -4452,10 +4744,12 @@ class LLMBot(commands.Bot):
                                 re.sub(r'[.,;:!?)]+$', '', v.get("source_url", ""))
                                 for v in videos if v.get("source_url")
                             }
+                            vid_page_urls_strip = list(curr_media_info.get("video_embed_page_urls") or [])
                             remaining = [
                                 w for w in prompt.split()
                                 if (
                                     re.sub(r'[.,;:!?)]+$', '', w) not in extracted_vid_urls
+                                    and not _url_matches_video_embed_page(re.sub(r'[.,;:!?)]+$', '', w), vid_page_urls_strip)
                                     and not (any(v.get("is_youtube") for v in videos) and is_youtube_url(re.sub(r'[.,;:!?)]+$', '', w)))
                                 )
                             ]
@@ -4479,7 +4773,7 @@ class LLMBot(commands.Bot):
                         if not should_process_video and not should_process_audio:
                             await status_msg.edit(content="🖼️ **Processing image(s)...** Please wait, image analysis can take a moment.")
 
-                        skip_yt_thumbs = bool(should_process_video)
+                        skip_yt_thumbs = bool(should_process_video or media_context["has_video_candidates"])
                         extract_img_kwargs: Dict[str, Any] = {}
                         if skip_yt_thumbs:
                             extract_img_kwargs["skip_youtube_thumbnails"] = True
