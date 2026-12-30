@@ -1434,6 +1434,94 @@ class TestGeminiDecisionsAPI(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(err_res.startswith("⚠️"))
         self.assertIn("Model Not Found", err_res)
 
+    async def test_file_output_decision_routing_and_explicit_request_detection(self):
+        # Explicit natural-language file request regex: positives & non-false-positives
+        self.assertTrue(decision_agent.prompt_requests_file_output("put this in a text file"))
+        self.assertTrue(decision_agent.prompt_requests_file_output("Export the transcript as a .txt file"))
+        self.assertTrue(decision_agent.prompt_requests_file_output("attach it as a file please"))
+        self.assertTrue(decision_agent.prompt_requests_file_output("give me your answer as a txt file"))
+        self.assertFalse(decision_agent.prompt_requests_file_output("how do I write to a text file in Python?"))
+        self.assertFalse(decision_agent.prompt_requests_file_output("explain the history of Rome in detail"))
+        self.assertFalse(decision_agent.prompt_requests_file_output("what is a .txt file?"))
+
+        # JSON + regex fallback parsing and allow_file_output invariant
+        d_json = parse_routing_decision(
+            '{"web_search": false, "image_processing": false, "file_output": true}',
+            allow_web_search=False,
+            allow_file_output=True,
+        )
+        self.assertTrue(d_json.wants_file_output)
+        d_disallowed = parse_routing_decision(
+            '{"web_search": false, "image_processing": false, "file_output": true}',
+            allow_web_search=False,
+            allow_file_output=False,
+        )
+        self.assertFalse(d_disallowed.wants_file_output)
+        d_regex = parse_routing_decision(
+            "NO_SEARCH\nFILE_OUTPUT: yes",
+            allow_web_search=False,
+            allow_file_output=True,
+        )
+        self.assertTrue(d_regex.wants_file_output)
+
+        # Decisions API conservative threshold (default 0.65): borderline 0.58 stays False, 0.78 is True
+        d_borderline = decision_agent.parse_decisions_api_response(
+            {"answers": {"file_output": {"type": "noul", "noul": 0.58}}},
+            allow_web_search=False,
+            allow_image_generation=False,
+            allow_file_output=True,
+        )
+        self.assertFalse(d_borderline.wants_file_output)
+        d_confident = decision_agent.parse_decisions_api_response(
+            {"answers": {"file_output": {"type": "noul", "noul": 0.78}}},
+            allow_web_search=False,
+            allow_image_generation=False,
+            allow_file_output=True,
+        )
+        self.assertTrue(d_confident.wants_file_output)
+        d_disabled = decision_agent.parse_decisions_api_response(
+            {"answers": {"file_output": {"type": "noul", "noul": 0.99}}},
+            allow_web_search=False,
+            allow_image_generation=False,
+            allow_file_output=False,
+        )
+        self.assertFalse(d_disabled.wants_file_output)
+
+        # decide_message_routing includes file_output question only when allow_file_output=True
+        captured = {}
+
+        async def _fake_dec(input_text, questions, model_name, timeout=None):
+            captured["questions"] = dict(questions)
+            return {"answers": {"file_output": {"type": "noul", "noul": 0.1}}}
+
+        res_off = await decide_message_routing(
+            prompt="write a python program",
+            allow_web_search=True,
+            allow_file_output=False,
+            query_gemini_decision_fn=_fake_dec,
+        )
+        self.assertNotIn("file_output", captured["questions"])
+        self.assertFalse(res_off.wants_file_output)
+
+        # Explicit request fallback triggers wants_file_output even if model scored low
+        res_explicit = await decide_message_routing(
+            prompt="put this list in a text file",
+            allow_web_search=False,
+            allow_file_output=True,
+            query_gemini_decision_fn=_fake_dec,
+        )
+        self.assertIn("file_output", captured["questions"])
+        self.assertTrue(res_explicit.wants_file_output)
+
+        # Replied-to context asking for a text file must NOT trigger explicit fallback on current user's casual reply
+        res_reply = await decide_message_routing(
+            prompt='[Context: Replying to a message by Alice: "put this in a text file"]\n\nlol thanks',
+            allow_web_search=False,
+            allow_file_output=True,
+            query_gemini_decision_fn=_fake_dec,
+        )
+        self.assertFalse(res_reply.wants_file_output)
+
 
 if __name__ == "__main__":
     unittest.main()

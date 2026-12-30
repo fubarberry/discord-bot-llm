@@ -431,7 +431,7 @@ def _make_bot(tmp_dir: str) -> bot_mod.LLMBot:
     b.video_role_name = None
     b.daily_budget_usd = 0.0
     b.monthly_budget_usd = 0.0
-    b.long_response_file_threshold = 2000
+    b.long_response_file_threshold = 4000
     b.media_usage_file = os.path.join(tmp_dir, "media_usage.json")
     b._media_usage = {}
     b.media_cache_file = os.path.join(tmp_dir, "media_cache.json")
@@ -2286,8 +2286,8 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
         self.assertEqual(msg.reply.call_count, 1)  # Only early status reply
         self.assertTrue(msg.channel.send.await_count >= 1)
 
-        # /info shows 📄 Long Output File and decision_video_mode
-        self.bot.long_response_file_threshold = 2000
+        # /info shows 📄 Long Output File, decision_video_mode, and decision_file_output
+        self.bot.long_response_file_threshold = 4000
         self.bot.last_response_info = {
             "provider": "GEMINI",
             "model": "gemini-4-hydrogen",
@@ -2295,26 +2295,116 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
             "decision_image_processing": False,
             "decision_video_processing": True,
             "decision_video_mode": "transcript_only",
+            "decision_file_output": True,
         }
         info_inter = _make_interaction(user_id=1, is_admin=True)
         info_inter.client = self.bot
         asyncio.run(bot_mod.info_command.callback(info_inter))
         info_embed = info_inter.response.send_message.call_args.kwargs["embed"]
         fields = {f.name: f.value for f in info_embed.fields}
-        self.assertEqual(fields["📄 Long Output File"], "Attach `.txt` if `>2,000` chars")
+        self.assertEqual(fields["📄 Long Output File"], "Attach `.txt` if `>4,000` chars or file task")
         self.assertIn("Video: **Yes** (`transcript_only`)", fields["🧭 Decision Routing"])
+        self.assertIn("File: **Yes**", fields["🧭 Decision Routing"])
 
-        # /help stays <= 25 fields and setup() registers longoutput
+        # /help stays <= 25 fields and setup() registers longoutput with default 4000
         help_inter = _make_interaction(user_id=1)
         help_inter.client = self.bot
         asyncio.run(bot_mod.help_command.callback(help_inter))
         help_embed = help_inter.response.send_message.call_args.kwargs["embed"]
         self.assertLessEqual(len(help_embed.fields), 25)
-        self.assertTrue(any("/longoutput" in f.name for f in help_embed.fields))
+        long_help = next(f for f in help_embed.fields if "/longoutput" in f.name)
+        self.assertIn("4000", long_help.value)
 
         fresh_bot = _make_bot(self._tmp.name)
         asyncio.run(bot_mod.setup(fresh_bot))
         self.assertIn("longoutput", {c.name for c in fresh_bot.tree.get_commands()})
+
+    def test_selective_txt_attachment_threshold_and_file_tasks(self):
+        # 1. Normal 3,101-char response stays inline (chunked) with default 4000 threshold
+        self.bot.long_response_file_threshold = bot_mod.DEFAULT_LONG_RESPONSE_FILE_THRESHOLD
+        self.assertEqual(self.bot.long_response_file_threshold, 4000)
+        normal_3101 = ("Detailed explanation sentence. " * 100) + "x" * 1
+        self.assertEqual(len(normal_3101), 3101)
+        msg_normal = _make_discord_message(131, "explain how CPU caches work", bot_user=self.bot.user)
+        with patch.object(
+            bot_mod,
+            "decide_message_routing",
+            new=AsyncMock(return_value=decision_agent.RoutingDecision(wants_file_output=False)),
+        ) as mock_dec_norm, patch.object(
+            bot_mod, "get_llm_response", new=AsyncMock(return_value=normal_3101)
+        ):
+            asyncio.run(self.bot.on_message(msg_normal))
+        self.assertTrue(mock_dec_norm.call_args.kwargs["allow_file_output"])
+        # Only initial status reply; no .txt file attachment reply; second chunk sent via channel.send
+        self.assertEqual(msg_normal.reply.call_count, 1)
+        self.assertEqual(msg_normal.channel.send.await_count, 1)
+
+        # 2. Normal response exceeding 4,000 chars attaches as response.txt with length header
+        very_long = "Paragraph content here. " * 180
+        self.assertGreater(len(very_long), 4000)
+        msg_long = _make_discord_message(132, "give me a full history of Rome", bot_user=self.bot.user)
+        with patch.object(
+            bot_mod,
+            "decide_message_routing",
+            new=AsyncMock(return_value=decision_agent.RoutingDecision(wants_file_output=False)),
+        ), patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value=very_long)):
+            asyncio.run(self.bot.on_message(msg_long))
+        self.assertEqual(msg_long.reply.call_count, 2)
+        long_kwargs = msg_long.reply.call_args_list[1].kwargs
+        self.assertEqual(long_kwargs["file"].filename, "response.txt")
+        self.assertIn("Response is ", long_kwargs["content"])
+
+        # 3. File-oriented task (writing a program, 1,200 chars < 4,000) attaches as response.txt
+        program_out = "```python\n" + ("def step():\n    return 42\n\n" * 45) + "```"
+        self.assertGreaterEqual(len(program_out), bot_mod.FILE_OUTPUT_TASK_MIN_CHARS)
+        self.assertLess(len(program_out), 4000)
+        msg_prog = _make_discord_message(133, "write a python program to manage todos", bot_user=self.bot.user)
+        with patch.object(
+            bot_mod,
+            "decide_message_routing",
+            new=AsyncMock(return_value=decision_agent.RoutingDecision(wants_file_output=True)),
+        ), patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value=program_out)):
+            asyncio.run(self.bot.on_message(msg_prog))
+        self.assertEqual(msg_prog.reply.call_count, 2)
+        prog_kwargs = msg_prog.reply.call_args_list[1].kwargs
+        self.assertEqual(prog_kwargs["file"].filename, "response.txt")
+        self.assertIn("Output attached as `response.txt`", prog_kwargs["content"])
+
+        # 4. Very short output (120 chars) on wants_file_output=True without explicit request stays inline
+        short_transcript = "They said: Hey, don't forget to pick up milk on the way home."
+        msg_short = _make_discord_message(134, "transcribe this quick voice note", bot_user=self.bot.user)
+        with patch.object(
+            bot_mod,
+            "decide_message_routing",
+            new=AsyncMock(return_value=decision_agent.RoutingDecision(wants_file_output=True)),
+        ), patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value=short_transcript)):
+            asyncio.run(self.bot.on_message(msg_short))
+        self.assertEqual(msg_short.reply.call_count, 1)  # No attachment; edited inline
+
+        # 5. Explicit request ("put this in a .txt file") attaches even when short
+        msg_explicit = _make_discord_message(135, "put a 3-item grocery list in a .txt file", bot_user=self.bot.user)
+        with patch.object(
+            bot_mod,
+            "decide_message_routing",
+            new=AsyncMock(return_value=decision_agent.RoutingDecision(wants_file_output=True)),
+        ), patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value="- Milk\n- Bread\n- Eggs")):
+            asyncio.run(self.bot.on_message(msg_explicit))
+        self.assertEqual(msg_explicit.reply.call_count, 2)
+        self.assertEqual(msg_explicit.reply.call_args_list[1].kwargs["file"].filename, "response.txt")
+
+        # 6. Threshold 0 disables ALL .txt attachments and passes allow_file_output=False
+        self.bot.long_response_file_threshold = 0
+        msg_off = _make_discord_message(136, "put this program in a text file", bot_user=self.bot.user)
+        with patch.object(
+            bot_mod,
+            "decide_message_routing",
+            new=AsyncMock(return_value=decision_agent.RoutingDecision(wants_file_output=True)),
+        ) as mock_dec_off, patch.object(
+            bot_mod, "get_llm_response", new=AsyncMock(return_value=program_out)
+        ):
+            asyncio.run(self.bot.on_message(msg_off))
+        self.assertFalse(mock_dec_off.call_args.kwargs["allow_file_output"])
+        self.assertEqual(msg_off.reply.call_count, 1)  # No file attachment when disabled
 
     def test_video_embeds_not_classified_as_images_and_thumbs_skipped(self):
         yt_url = "https://www.youtube.com/watch?v=9hE5-98ZeCg"

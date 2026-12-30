@@ -17,6 +17,7 @@ from decision_agent import (
     DEFAULT_DECISION_MODEL,
     prompt_requests_transparency,
     prompt_requests_pfp_edit,
+    prompt_requests_file_output,
 )
 from llm_client_gemini import (
     generate_gemini_image,
@@ -115,7 +116,8 @@ EMBED_UNFURL_WAIT_TIMEOUT = 2.0
 EMBED_UNFURL_FALLBACK_DELAY = 0.8
 MAX_PROCESSED_MEDIA_PER_CHANNEL = 30
 UNKNOWN_AUDIO_DURATION_MAX_BYTES = 2 * 1024 * 1024
-DEFAULT_LONG_RESPONSE_FILE_THRESHOLD = 2000
+DEFAULT_LONG_RESPONSE_FILE_THRESHOLD = 4000
+FILE_OUTPUT_TASK_MIN_CHARS = 500
 MAX_HISTORY_ASSISTANT_CHARS = 6000
 POPULAR_GEMINI_VIDEO_MODELS = [
     "gemini-3.5-flash-lite",
@@ -1290,7 +1292,7 @@ def _build_response_text_filename(
     audio: List[Dict[str, Any]],
     actual_video_mode: Optional[str],
 ) -> str:
-    """Builds a safe ASCII .txt filename for attaching long responses."""
+    """Builds a safe ASCII .txt filename for attaching long or file-oriented responses."""
     raw_label = ""
     if videos and isinstance(videos[0], dict):
         raw_label = str(videos[0].get("title") or videos[0].get("label") or videos[0].get("filename") or "")
@@ -1298,9 +1300,10 @@ def _build_response_text_filename(
         raw_label = str(audio[0].get("label") or audio[0].get("filename") or "")
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_label).strip("_").lower()[:40]
 
+    prompt_lower = (prompt or "").lower()
     wants_transcript = (
         actual_video_mode == VIDEO_MODE_TRANSCRIPT_ONLY
-        or "transcript" in (prompt or "").lower()
+        or any(word in prompt_lower for word in ("transcript", "transcribe", "transcription"))
     )
     if wants_transcript:
         return f"transcript_{slug}.txt" if slug else "transcript.txt"
@@ -1311,17 +1314,53 @@ def _build_response_text_filename(
     return "response.txt"
 
 
+def _should_attach_response_file(
+    discord_response: str,
+    clean_body: str,
+    long_threshold: int,
+    prompt: str = "",
+    routing_decision: Any = None,
+) -> Tuple[bool, str]:
+    """
+    Determines whether a response should be attached as a .txt file.
+
+    Returns (should_attach, reason) where reason is:
+    - ""         : send inline (chunked across messages if > 2000 chars)
+    - "length"   : response exceeds the configured long-output character threshold (default 4000)
+    - "explicit" : user explicitly asked for a text file / attachment
+    - "task"     : decision model determined the task specifically benefits from an external file
+                   (e.g., writing a full program/script or transcribing media) and output is substantial
+    """
+    if not long_threshold or long_threshold <= 0:
+        return False, ""
+    if len(discord_response) > long_threshold:
+        return True, "length"
+    if prompt_requests_file_output(prompt):
+        return True, "explicit"
+    if (
+        routing_decision is not None
+        and bool(getattr(routing_decision, "wants_file_output", False))
+        and len(clean_body) >= FILE_OUTPUT_TASK_MIN_CHARS
+    ):
+        return True, "task"
+    return False, ""
+
+
 def _build_long_response_message(
     clean_body: str,
     filename: str,
     footer_lines: List[str],
     max_len: int = 2000,
+    reason: str = "length",
 ) -> str:
     """
     Formats a concise <= max_len Discord reply summarizing an attached .txt output,
     including a safe preview snippet and all trailing -# footer lines.
     """
-    header = f"📄 Response is {len(clean_body):,} characters — full output attached as `{filename}`."
+    if reason == "length":
+        header = f"📄 Response is {len(clean_body):,} characters — full output attached as `{filename}`."
+    else:
+        header = f"📄 Output attached as `{filename}` ({len(clean_body):,} characters)."
     footer_block = "\n".join(line for line in footer_lines if line)
     suffix = f"\n{footer_block}" if footer_block else ""
     overhead = len(header) + len(suffix)
@@ -3575,11 +3614,13 @@ class LLMBot(commands.Bot):
         used_cached_media: bool = False,
         decision_downgraded: bool = False,
         reply_message: Any = None,
+        user_prompt: Optional[str] = None,
     ) -> None:
         """
         Records usage/cost metadata, updates text-only conversation history, increments
         media quotas, cooldowns, summary cache, and dedup history on success only,
-        appends footers, and delivers the reply (attaching a .txt file for long outputs).
+        appends footers, and delivers the reply (attaching a .txt file for very long
+        outputs or file-oriented tasks).
         """
         images = images or []
         audio = audio or []
@@ -3662,6 +3703,7 @@ class LLMBot(commands.Bot):
             "decision_audio_processing": resp_metadata.get("decision_audio_processing", getattr(routing_decision, "needs_audio_processing", None) if routing_decision else None),
             "decision_video_processing": resp_metadata.get("decision_video_processing", getattr(routing_decision, "needs_video_processing", None) if routing_decision else None),
             "decision_video_mode": resp_metadata.get("decision_video_mode", getattr(routing_decision, "suggested_video_mode", None) if routing_decision else None),
+            "decision_file_output": resp_metadata.get("decision_file_output", getattr(routing_decision, "wants_file_output", None) if routing_decision else None),
             "google_search_queries": resp_metadata.get("google_search_queries"),
             "web_search_queries": resp_metadata.get("web_search_queries"),
             "web_search_pages_read": resp_metadata.get("web_search_pages_read", 0),
@@ -3760,7 +3802,14 @@ class LLMBot(commands.Bot):
 
         discord_response = "\n".join([clean_body] + footer_lines) if footer_lines else clean_body
         long_threshold = getattr(self, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD)
-        will_attach_file = bool(long_threshold > 0 and len(discord_response) > long_threshold)
+        explicit_prompt_text = user_prompt if user_prompt is not None else prompt
+        will_attach_file, attach_reason = _should_attach_response_file(
+            discord_response=discord_response,
+            clean_body=clean_body,
+            long_threshold=long_threshold,
+            prompt=explicit_prompt_text,
+            routing_decision=routing_decision,
+        )
         attachment_filename = (
             _build_response_text_filename(prompt, videos, audio, actual_video_mode)
             if will_attach_file
@@ -3810,7 +3859,12 @@ class LLMBot(commands.Bot):
 
         if will_attach_file:
             attachment_bytes = clean_body.encode("utf-8")
-            summary_content = _build_long_response_message(clean_body, attachment_filename, footer_lines)
+            summary_content = _build_long_response_message(
+                clean_body,
+                attachment_filename,
+                footer_lines,
+                reason=attach_reason or "length",
+            )
             sent_via_webhook = await self.send_via_webhook(
                 channel=channel,
                 content=summary_content,
@@ -4598,6 +4652,7 @@ class LLMBot(commands.Bot):
                     allow_audio=True,
                     allow_video=(self.video_processing_mode != VIDEO_MODE_OFF),
                     configured_video_mode=self.video_processing_mode,
+                    allow_file_output=(getattr(self, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD) > 0),
                     decision_model=self.gemini_decision_model,
                     fallback_model=self.gemini_fallback_model,
                     active_provider=self.llm_provider,
@@ -5349,6 +5404,7 @@ class LLMBot(commands.Bot):
                         used_cached_media=used_cached_media,
                         decision_downgraded=decision_downgraded,
                         reply_message=message,
+                        user_prompt=raw_prompt,
                     )
                 finally:
                     if media_guard_active:
@@ -5516,7 +5572,8 @@ async def info_command(interaction: discord.Interaction):
         dec_vid = info.get("decision_video_processing")
         dec_vid_mode = info.get("decision_video_mode")
         dec_aud = info.get("decision_audio_processing")
-        if dec_ws is not None or dec_img is not None or dec_vid is not None or dec_aud is not None:
+        dec_file = info.get("decision_file_output")
+        if dec_ws is not None or dec_img is not None or dec_vid is not None or dec_aud is not None or dec_file is not None:
             ws_label = "Yes" if dec_ws else "No"
             img_label = "Yes" if dec_img else "No"
             routing_str = f"Search: **{ws_label}** | Images: **{img_label}**"
@@ -5527,6 +5584,8 @@ async def info_command(interaction: discord.Interaction):
                     routing_str += f" | Video: **{'Yes' if dec_vid else 'No'}**"
             if dec_aud is not None:
                 routing_str += f" | Audio: **{'Yes' if dec_aud else 'No'}**"
+            if dec_file:
+                routing_str += " | File: **Yes**"
             embed.add_field(name="🧭 Decision Routing", value=routing_str, inline=True)
         if provider_val == "GEMINI":
             fb_model = info.get("fallback_model") or bot.gemini_fallback_model
@@ -5535,7 +5594,7 @@ async def info_command(interaction: discord.Interaction):
             embed.add_field(name="⏱️ Timeout", value=f"Primary TTFT: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
 
         long_thresh = getattr(bot, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD)
-        long_file_str = f"Attach `.txt` if `>{long_thresh:,}` chars" if long_thresh > 0 else "Disabled (split messages)"
+        long_file_str = f"Attach `.txt` if `>{long_thresh:,}` chars or file task" if long_thresh > 0 else "Disabled (split messages)"
         embed.add_field(name="📄 Long Output File", value=long_file_str, inline=True)
 
         img_role_str = bot._get_image_role_display(getattr(interaction, "guild", None))
@@ -5584,7 +5643,7 @@ async def info_command(interaction: discord.Interaction):
             embed.add_field(name="⏱️ Timeout", value=f"Primary TTFT: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
 
         long_thresh = getattr(bot, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD)
-        long_file_str = f"Attach `.txt` if `>{long_thresh:,}` chars" if long_thresh > 0 else "Disabled (split messages)"
+        long_file_str = f"Attach `.txt` if `>{long_thresh:,}` chars or file task" if long_thresh > 0 else "Disabled (split messages)"
         embed.add_field(name="📄 Long Output File", value=long_file_str, inline=True)
 
         img_role_str = bot._get_image_role_display(getattr(interaction, "guild", None))
@@ -6704,7 +6763,7 @@ async def video_cache_command(interaction: discord.Interaction, clear: bool = Fa
     )
 
 
-@app_commands.command(name="longoutput", description="View or set the character threshold for attaching long replies as a .txt file (Admin only).")
+@app_commands.command(name="longoutput", description="View or set the character threshold for attaching long/file-task replies as a .txt file (Admin only).")
 @app_commands.describe(threshold="Character count above which replies attach as a .txt file (500 - 20000; 0 disables).")
 @app_commands.default_permissions(administrator=True)
 async def long_output_command(interaction: discord.Interaction, threshold: Optional[int] = None):
@@ -6717,7 +6776,7 @@ async def long_output_command(interaction: discord.Interaction, threshold: Optio
         curr = getattr(bot, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD)
         if curr > 0:
             await interaction.response.send_message(
-                f"Current long-output attachment threshold: **`>{curr:,}` characters** (attaches full output as a `.txt` file).\n"
+                f"Current long-output attachment threshold: **`>{curr:,}` characters** (also attaches `.txt` for file-oriented tasks like writing programs/transcripts or explicit file requests).\n"
                 f"-# Pass `threshold:0` to disable file attachments and split replies into multiple messages instead.",
                 ephemeral=True,
             )
@@ -6744,7 +6803,7 @@ async def long_output_command(interaction: discord.Interaction, threshold: Optio
         )
     else:
         await interaction.response.send_message(
-            f"✅ Replies exceeding **`{threshold:,}` characters** will now be attached as a `.txt` file with a short inline preview.",
+            f"✅ Replies exceeding **`{threshold:,}` characters** (or file-oriented tasks like programs/transcripts) will now be attached as a `.txt` file with a short inline preview.",
             ephemeral=True,
         )
 
@@ -6791,7 +6850,7 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="/imagine [prompt] [transparent] [image] [image2]", value="Generates, edits, or combines images (1K max, optional transparent PNG, up to 2 input images).", inline=False)
     embed.add_field(name="/videomode, /videomodel, /videoduration, /videocache", value="Admin controls for video mode (`agentic` / `audio_only` / `transcript_only` / `off`; decision model may auto-downgrade), dedicated media model, max durations (clipping supported), and summary cache.", inline=False)
     embed.add_field(name="/videolimit, /videorole, /budget", value="Admin controls for daily A/V quotas & cooldown, optional role restriction, and daily/monthly USD spend circuit breakers.", inline=False)
-    embed.add_field(name="/longoutput [chars]", value="Sets character threshold for attaching long replies as `.txt` files (Admin only; default `2000`, `0` disables).", inline=False)
+    embed.add_field(name="/longoutput [chars]", value="Sets character threshold for attaching long replies (and file-oriented tasks) as `.txt` files (Admin only; default `4000`, `0` disables).", inline=False)
     embed.add_field(name="/timeout, /fallbacktimeout", value="Sets primary TTFT and fallback Gemini timeouts in seconds (Admin only).", inline=False)
     embed.add_field(name="/temp [0.0 - 2.0]", value="Sets the model temperature between 0.0 and 2.0 (Admin only). Default is 0.7.", inline=False)
     embed.add_field(name="/setprompt [name|custom]", value="Sets the bot's system prompt. This disables random mode.", inline=False)

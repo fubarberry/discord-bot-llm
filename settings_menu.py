@@ -46,7 +46,7 @@ _DISCORD_UI = getattr(discord, "ui", None)
 _BaseDiscordView = getattr(_DISCORD_UI, "View", object)
 _BaseDiscordModal = getattr(_DISCORD_UI, "Modal", object)
 
-DEFAULT_LONG_RESPONSE_THRESHOLD = 2000
+DEFAULT_LONG_RESPONSE_THRESHOLD = 4000
 DEFAULT_SETTINGS_TIMEOUT = 300.0
 ADMIN_REQUIRED_MSG = "❌ You do not have permission to change this setting (Administrator required)."
 
@@ -177,7 +177,7 @@ def _dedupe_models(candidates: Sequence[Optional[str]], limit: int = 25) -> List
 
 def _format_long_output_summary(threshold: int) -> str:
     if threshold > 0:
-        return f"`.txt` if `>{threshold:,}` chars"
+        return f"`.txt` if `>{threshold:,}` chars or file task"
     return "Disabled (split messages)"
 
 
@@ -1685,7 +1685,7 @@ class SettingsMenuView(_BaseDiscordView):
                     "key": "long_output",
                     "label": "Long Output .txt Chars (0 or 500-20000)",
                     "default": str(getattr(self.bot, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_THRESHOLD)),
-                    "placeholder": "2000 (0 disables)",
+                    "placeholder": "4000 (0 disables)",
                     "max_length": 16,
                 },
                 {

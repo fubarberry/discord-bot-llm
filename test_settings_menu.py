@@ -400,7 +400,7 @@ def _make_fake_bot():
     b.gemini_fallback_timeout = 30.0
     b.max_history = 15
     b.temperature = 0.7
-    b.long_response_file_threshold = 2000
+    b.long_response_file_threshold = 4000
     b.media_cache_ttl = 86400
     b._media_cache = {"youtube:abc": {"summary": "cached"}}
     b.message_history = {77: [{"role": "user", "content": "hi"}]}

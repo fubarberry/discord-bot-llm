@@ -28,6 +28,7 @@ class RoutingDecision:
     needs_image_generation: bool = False
     wants_transparent_background: bool = False
     wants_user_pfp: bool = False
+    wants_file_output: bool = False
     decision_model_used: Optional[str] = None
     decision_provider: Optional[str] = None
     decision_fallback_used: bool = False
@@ -65,6 +66,19 @@ _EXISTING_PFP_REF_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FILE_OUTPUT_REQUEST_RE = re.compile(
+    r"(?:"
+    r"\b(?:put|export|send|attach|give|output|provide|deliver|return)\b"
+    r"(?:[^.!?\n]{0,60}?)"
+    r"\b(?:as|in|into|to)\s+(?:a\s+)?(?:text\s+file|\.txt(?:\s+file)?|txt\s+file|file\s+attachment|downloadable\s+file)\b|"
+    r"\bsave\s+(?:this|it|that|your\s+(?:response|output|reply|answer)|the\s+(?:response|output|reply|answer|result|transcript|code|script|program|list))\s+"
+    r"(?:as|in|into|to)\s+(?:a\s+)?(?:text\s+file|\.txt(?:\s+file)?|txt\s+file|file\s+attachment|downloadable\s+file)\b|"
+    r"\b(?:as|into)\s+a\s+(?:text\s+file|\.txt(?:\s+file)?|txt\s+file|downloadable\s+file|file\s+attachment)\b|"
+    r"\battach\b(?:[^.!?\n]{0,40}?)\bas\s+a\s+file\b"
+    r")",
+    re.IGNORECASE,
+)
+
 
 def prompt_requests_transparency(prompt: Optional[str]) -> bool:
     """Detects explicit natural-language requests for transparent or partially transparent PNG output."""
@@ -81,6 +95,16 @@ def prompt_requests_pfp_edit(prompt: Optional[str]) -> bool:
     if not prompt or not isinstance(prompt, str):
         return False
     return bool(_EXISTING_PFP_REF_RE.search(prompt))
+
+
+def prompt_requests_file_output(prompt: Optional[str]) -> bool:
+    """
+    Detects explicit natural-language requests to deliver the bot's output as a text file attachment
+    (e.g. 'put this in a text file', 'export as a .txt file', 'attach this as a file').
+    """
+    if not prompt or not isinstance(prompt, str):
+        return False
+    return bool(_FILE_OUTPUT_REQUEST_RE.search(prompt))
 
 
 def get_default_decision_model() -> str:
@@ -369,11 +393,12 @@ def parse_routing_decision(
     has_video: bool = False,
     allow_audio: bool = True,
     allow_video: bool = True,
+    allow_file_output: bool = True,
 ) -> RoutingDecision:
     """
     Parses the decision model's output into a RoutingDecision, enforcing web-search, media
-    (image/audio/video), and image-generation invariants.
-    Audio and video default to False (fail-closed) when omitted or unparseable.
+    (image/audio/video), image-generation, and file-output invariants.
+    Audio, video, and file_output default to False (fail-closed) when omitted or unparseable.
     """
     raw_str = raw_text or ""
     parsed_dict = _extract_json_object(raw_str)
@@ -387,6 +412,7 @@ def parse_routing_decision(
     needs_image_generation = False
     wants_transparent_background = False
     wants_user_pfp = False
+    wants_file_output = False
 
     if parsed_dict is not None:
         ws_key = next(
@@ -452,6 +478,13 @@ def parse_routing_decision(
         if pfp_key is not None:
             wants_user_pfp = _coerce_bool(parsed_dict[pfp_key], default=False)
 
+        file_key = next(
+            (k for k in ("file_output", "wants_file_output", "attach_file", "export_as_file", "use_text_file") if k in parsed_dict),
+            None
+        )
+        if file_key is not None:
+            wants_file_output = _coerce_bool(parsed_dict[file_key], default=False)
+
         # If a non-empty search query was returned without explicit web_search=false, treat as search needed
         if ws_key is None and search_query:
             needs_web_search = True
@@ -497,6 +530,10 @@ def parse_routing_decision(
         if pfp_match:
             wants_user_pfp = _coerce_bool(pfp_match.group(1), default=False)
 
+        file_match = re.search(r"(?:FILE_OUTPUT|ATTACH_FILE|TEXT_FILE)\s*:\s*(true|false|yes|no)", raw_str, re.IGNORECASE)
+        if file_match:
+            wants_file_output = _coerce_bool(file_match.group(1), default=False)
+
     # Enforce invariants
     if not allow_web_search:
         needs_web_search = False
@@ -523,6 +560,9 @@ def parse_routing_decision(
         wants_transparent_background = False
         wants_user_pfp = False
 
+    if not allow_file_output:
+        wants_file_output = False
+
     return RoutingDecision(
         needs_web_search=needs_web_search,
         search_query=search_query,
@@ -533,6 +573,7 @@ def parse_routing_decision(
         needs_image_generation=needs_image_generation,
         wants_transparent_background=wants_transparent_background,
         wants_user_pfp=wants_user_pfp,
+        wants_file_output=wants_file_output,
         raw_response=raw_str
     )
 
@@ -548,6 +589,7 @@ def _build_decision_system_prompt(
     video_already_processed: bool = False,
     audio_already_processed: bool = False,
     ask_video_mode: bool = True,
+    allow_file_output: bool = False,
 ) -> str:
     """Builds the system instruction for the decision routing model."""
     ws_rule = (
@@ -649,11 +691,23 @@ def _build_decision_system_prompt(
     else:
         gen_rule = ""
 
+    if allow_file_output:
+        file_output_rule = (
+            "- file_output: true ONLY if the user explicitly asks for a text file/attachment, OR the task "
+            "specifically benefits from an external downloadable file — such as writing a complete program, "
+            "script, or full source/config/data file (JSON/CSV/YAML/SQL/HTML), or transcribing audio/video "
+            "into a verbatim transcript/captions/subtitles. false for normal Q&A, explanations, essays, "
+            "summaries, lists, comparisons, news/search answers, small code examples, or casual chat (even if detailed).\n"
+        )
+        schema_fields.append('"file_output": true/false')
+    else:
+        file_output_rule = ""
+
     schema = "{" + ", ".join(schema_fields) + "}"
 
     return (
         "You are an AI routing decision model. Your job is to decide whether a user message requires "
-        "web search, image/audio/video processing, and/or image generation/editing.\n"
+        "web search, image/audio/video processing, image generation/editing, and/or external text-file delivery.\n"
         "Respond strictly with a single valid JSON object and nothing else (no markdown, no explanation) in this exact schema:\n"
         f"{schema}\n\n"
         "Rules:\n"
@@ -661,6 +715,7 @@ def _build_decision_system_prompt(
         f"{img_rule}"
         f"{extra_rules}"
         f"{gen_rule}"
+        f"{file_output_rule}"
     )
 
 
@@ -675,6 +730,7 @@ def _build_decisions_api_questions(
     video_already_processed: bool = False,
     audio_already_processed: bool = False,
     ask_video_mode: bool = True,
+    allow_file_output: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """Builds the structured `noul` and `choice` question map for the Gemini Decisions API."""
     questions: Dict[str, Dict[str, Any]] = {}
@@ -851,6 +907,28 @@ def _build_decisions_api_questions(
             },
         }
 
+    if allow_file_output:
+        questions["file_output"] = {
+            "type": "noul",
+            "instructions": (
+                "Does the user's request specifically benefit from delivering the response as an attached "
+                "downloadable text file rather than regular inline Discord chat messages?"
+            ),
+            "criteria": {
+                "true_description": (
+                    "The user explicitly asks for a text file/attachment/export (e.g., 'put this in a .txt file', "
+                    "'export as a file'), OR asks to write a complete program, script, or full source/config/data "
+                    "file (JSON/CSV/YAML/SQL/HTML), OR asks to transcribe audio/video or produce a verbatim "
+                    "transcript, captions, or subtitles where an external file is genuinely more useful to save or copy."
+                ),
+                "false_description": (
+                    "Normal Q&A, explanations, essays, summaries, lists, comparisons, recommendations, news/search "
+                    "answers, creative writing, brainstorming, math, small code examples or debugging snippets, "
+                    "or casual conversation — even if the answer may be fairly detailed or multi-paragraph."
+                ),
+            },
+        }
+
     return questions
 
 
@@ -880,11 +958,15 @@ def parse_decisions_api_response(
     has_video: bool = False,
     allow_audio: bool = True,
     allow_video: bool = True,
+    allow_file_output: bool = True,
+    file_output_threshold: Optional[float] = None,
 ) -> RoutingDecision:
     """
     Parses a Gemini Decisions API JSON response into a RoutingDecision,
-    enforcing web-search, media (image/audio/video), and image-generation invariants.
-    Audio and video default to False (fail-closed) if missing from answers.
+    enforcing web-search, media (image/audio/video), image-generation, and file-output invariants.
+    Audio, video, and file_output default to False (fail-closed) if missing from answers.
+    file_output uses a slightly more conservative confidence threshold (default 0.65) to avoid
+    over-attaching borderline chat replies as files.
     """
     answers = response_data.get("answers")
     if not isinstance(answers, dict):
@@ -952,6 +1034,15 @@ def parse_decisions_api_response(
                 default=False,
             )
 
+    wants_file_output = False
+    if allow_file_output and "file_output" in answers:
+        eff_file_thresh = file_output_threshold if file_output_threshold is not None else max(threshold, 0.65)
+        wants_file_output = _extract_noul_bool(
+            answers["file_output"],
+            threshold=eff_file_thresh,
+            default=False,
+        )
+
     try:
         raw_str = json.dumps(response_data)
     except Exception:
@@ -967,6 +1058,7 @@ def parse_decisions_api_response(
         needs_image_generation=needs_image_generation,
         wants_transparent_background=wants_transparent_background,
         wants_user_pfp=wants_user_pfp,
+        wants_file_output=wants_file_output,
         raw_response=raw_str,
     )
 
@@ -1014,6 +1106,7 @@ async def decide_message_routing(
     allow_audio: bool = True,
     allow_video: bool = True,
     configured_video_mode: Optional[str] = None,
+    allow_file_output: bool = False,
     decision_model: Optional[str] = None,
     fallback_model: Optional[str] = None,
     active_provider: Optional[str] = None,
@@ -1027,8 +1120,8 @@ async def decide_message_routing(
 ) -> Optional[RoutingDecision]:
     """
     Runs the decision model (defaulting to gemini-decision-1) to determine whether
-    web search, image/audio/video processing (plus video mode downgrades), and/or
-    image generation/editing are needed for a message.
+    web search, image/audio/video processing (plus video mode downgrades),
+    image generation/editing, and/or external text-file delivery are needed for a message.
     """
     media_flags = _extract_media_flags(media_context)
     has_media = media_flags["has_images"]
@@ -1037,13 +1130,14 @@ async def decide_message_routing(
     video_already_processed = media_flags["video_already_processed"]
     audio_already_processed = media_flags["audio_already_processed"]
 
-    # Short-circuit when web search, all enabled media candidates, and image generation are inactive
+    # Short-circuit when web search, all enabled media candidates, image generation, and file output are inactive
     if (
         not allow_web_search
         and not has_media
         and not (has_audio and allow_audio)
         and not (has_video and allow_video)
         and not allow_image_generation
+        and not allow_file_output
     ):
         return RoutingDecision(
             needs_web_search=False,
@@ -1053,6 +1147,7 @@ async def decide_message_routing(
             needs_video_processing=False,
             needs_image_generation=False,
             wants_transparent_background=False,
+            wants_file_output=False,
         )
 
     ask_video_mode = bool(
@@ -1087,6 +1182,7 @@ async def decide_message_routing(
         video_already_processed=video_already_processed,
         audio_already_processed=audio_already_processed,
         ask_video_mode=ask_video_mode,
+        allow_file_output=allow_file_output,
     )
 
     tried_gemini_models = set()
@@ -1101,12 +1197,30 @@ async def decide_message_routing(
     )
     failure_reason: Optional[str] = None if can_try_gemini else "GEMINI_API_KEY missing"
 
+    def _extract_user_text_only(full_prompt: str) -> str:
+        """Strips leading bracketed reply/embed/forwarded context blocks so regex checks inspect only the user's own text."""
+        if not full_prompt or not isinstance(full_prompt, str):
+            return ""
+        parts = [p for p in full_prompt.split("\n\n") if p.strip()]
+        user_parts = [
+            p for p in parts
+            if not (
+                p.startswith("[Context:")
+                or p.startswith("[Embedded content")
+                or p.startswith("[Forwarded text:")
+            )
+        ]
+        return "\n\n".join(user_parts)
+
     def _apply_transparency_fallback(decision: RoutingDecision) -> RoutingDecision:
         if decision.needs_image_generation:
             if not decision.wants_transparent_background and prompt_requests_transparency(prompt):
                 decision.wants_transparent_background = True
             if not decision.wants_user_pfp and prompt_requests_pfp_edit(prompt):
                 decision.wants_user_pfp = True
+        if allow_file_output and not decision.wants_file_output:
+            if prompt_requests_file_output(_extract_user_text_only(prompt)):
+                decision.wants_file_output = True
         return decision
 
     # 1. Try Gemini decision model (even when main provider is LMSTUDIO)
@@ -1129,6 +1243,7 @@ async def decide_message_routing(
                 video_already_processed=video_already_processed,
                 audio_already_processed=audio_already_processed,
                 ask_video_mode=ask_video_mode,
+                allow_file_output=allow_file_output,
             )
             try:
                 api_resp = await decisions_fn(
@@ -1152,6 +1267,7 @@ async def decide_message_routing(
                     has_video=has_video,
                     allow_audio=allow_audio,
                     allow_video=allow_video,
+                    allow_file_output=allow_file_output,
                 )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = target_decision_model
@@ -1200,6 +1316,7 @@ async def decide_message_routing(
                     has_video=has_video,
                     allow_audio=allow_audio,
                     allow_video=allow_video,
+                    allow_file_output=allow_file_output,
                 )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = decision_meta.get("model") or target_decision_model
@@ -1266,6 +1383,7 @@ async def decide_message_routing(
                     has_video=has_video,
                     allow_audio=allow_audio,
                     allow_video=allow_video,
+                    allow_file_output=allow_file_output,
                 )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = target_fallback_model
@@ -1325,6 +1443,7 @@ async def decide_message_routing(
                 has_video=has_video,
                 allow_audio=allow_audio,
                 allow_video=allow_video,
+                allow_file_output=allow_file_output,
             )
             decision.decision_provider = "LMSTUDIO"
             decision.decision_model_used = active_model or "local-model"
@@ -1380,6 +1499,7 @@ async def decide_message_routing(
                     has_video=has_video,
                     allow_audio=allow_audio,
                     allow_video=allow_video,
+                    allow_file_output=allow_file_output,
                 )
                 decision.decision_provider = "GEMINI"
                 decision.decision_model_used = active_model
