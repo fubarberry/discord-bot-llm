@@ -6763,7 +6763,7 @@ async def video_cache_command(interaction: discord.Interaction, clear: bool = Fa
     )
 
 
-@app_commands.command(name="longoutput", description="View or set the character threshold for attaching long/file-task replies as a .txt file (Admin only).")
+@app_commands.command(name="longoutput", description="View or set the character limit for attaching long replies as .txt files (Admin only).")
 @app_commands.describe(threshold="Character count above which replies attach as a .txt file (500 - 20000; 0 disables).")
 @app_commands.default_permissions(administrator=True)
 async def long_output_command(interaction: discord.Interaction, threshold: Optional[int] = None):

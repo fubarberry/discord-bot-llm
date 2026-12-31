@@ -2317,7 +2317,11 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
 
         fresh_bot = _make_bot(self._tmp.name)
         asyncio.run(bot_mod.setup(fresh_bot))
-        self.assertIn("longoutput", {c.name for c in fresh_bot.tree.get_commands()})
+        registered_cmds = fresh_bot.tree.get_commands()
+        self.assertIn("longoutput", {c.name for c in registered_cmds})
+        for cmd in registered_cmds:
+            self.assertGreater(len(cmd.description), 0, f"/{cmd.name} missing description")
+            self.assertLessEqual(len(cmd.description), 100, f"/{cmd.name} description exceeds 100 chars ({len(cmd.description)})")
 
     def test_selective_txt_attachment_threshold_and_file_tasks(self):
         # 1. Normal 3,101-char response stays inline (chunked) with default 4000 threshold
