@@ -2594,6 +2594,20 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
         self.assertNotIn("WARNING:", ctx_text)
         self.assertIn("ONLY if that summary already accurately and completely answers", ctx_text)
 
+        vmode_criteria = q_vid_only["video_processing_mode"]["criteria"]
+        self.assertIn("general video summaries", vmode_criteria["agentic"])
+        self.assertIn("NOT for general video summaries", vmode_criteria["transcript_only"])
+        self.assertNotIn("purely speech/dialogue Q&A or summaries", vmode_criteria["transcript_only"])
+
+        sys_prompt = decision_agent._build_decision_system_prompt(
+            allow_web_search=False,
+            has_media=False,
+            has_video=True,
+            allow_video=True,
+            ask_video_mode=True,
+        )
+        self.assertIn("do NOT use for general video summaries", sys_prompt)
+
     def test_hls_bluesky_and_social_video_embed_classification(self):
         bsky_post_url = "https://mu.social/profile/hypv.bsky.social/post/3n5ssm3umvk2y"
         bsky_m3u8 = (
@@ -3296,6 +3310,209 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
                 asyncio.run(self.bot.on_message(msg_age_empty))
             edits_age = " ".join(str(c.kwargs.get("content", "")) for c in msg_age_empty._status_msg.edit.call_args_list)
             self.assertIn("Age-Restricted YouTube Video", edits_age)
+
+    def test_prompt_requires_fresh_video_watch_helper(self):
+        yt_url = "https://www.youtube.com/watch?v=9hE5-98ZeCg"
+        self.assertEqual(
+            bot_mod._prompt_requires_fresh_video_watch(f"give me a full transcript of {yt_url}", []),
+            (True, "transcript_only"),
+        )
+        self.assertEqual(
+            bot_mod._prompt_requires_fresh_video_watch("can I get verbatim captions?", []),
+            (True, "transcript_only"),
+        )
+        self.assertEqual(
+            bot_mod._prompt_requires_fresh_video_watch("please re-watch this video", []),
+            (True, None),
+        )
+        self.assertEqual(
+            bot_mod._prompt_requires_fresh_video_watch("what happens around 1:20 to 1:45?", []),
+            (True, None),
+        )
+        self.assertEqual(
+            bot_mod._prompt_requires_fresh_video_watch(
+                "what color shirt is he wearing on screen?",
+                [{"mode": "transcript_only"}],
+            ),
+            (True, "agentic"),
+        )
+        self.assertEqual(
+            bot_mod._prompt_requires_fresh_video_watch(
+                "what color shirt is he wearing on screen?",
+                [{"mode": "audio_only"}],
+            ),
+            (True, "agentic"),
+        )
+        self.assertEqual(
+            bot_mod._prompt_requires_fresh_video_watch(
+                "what color shirt is he wearing on screen?",
+                [{"mode": "agentic"}],
+            ),
+            (False, None),
+        )
+        self.assertEqual(bot_mod._prompt_requires_fresh_video_watch(yt_url, []), (False, None))
+        self.assertEqual(
+            bot_mod._prompt_requires_fresh_video_watch("what was point 2 again?", [{"mode": "agentic"}]),
+            (False, None),
+        )
+        self.assertEqual(
+            bot_mod._prompt_requires_fresh_video_watch("haha nice", [{"mode": "agentic"}]),
+            (False, None),
+        )
+
+    def test_cached_video_fresh_override_and_anti_hallucination_note(self):
+        yt_url = "https://www.youtube.com/watch?v=9hE5-98ZeCg"
+        yt_key = media_utils.build_media_dedup_key("video", youtube_id="9hE5-98ZeCg")
+        self.bot.video_processing_mode = "agentic"
+        self.bot._media_cache.clear()
+        self.bot.cache_media_result(
+            [{"dedup_key": yt_key, "label": "Demo", "duration_seconds": 180.0}],
+            kind="video",
+            summary_text="Brief intro summary.",
+            mode="agentic",
+        )
+        meta_ok = {"duration_seconds": 180.0, "is_live": False, "is_private_or_unavailable": False, "title": "Demo"}
+
+        # 1. Transcript follow-up overrides stale decision=False and downgrades cleanly to transcript_only without cache
+        msg_tr = _make_discord_message(501, f"give me a full transcript of {yt_url}", author_id=201, bot_user=self.bot.user)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=False))), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=meta_ok)) as mock_probe, \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value="00:00 Hello world transcript.")) as mock_llm:
+            asyncio.run(self.bot.on_message(msg_tr))
+        mock_probe.assert_awaited_once()
+        self.assertTrue(mock_llm.call_args.kwargs.get("videos"))
+        self.assertEqual(mock_llm.call_args.kwargs.get("video_mode"), "transcript_only")
+        self.assertNotIn("[Cached summary", mock_llm.call_args.args[0])
+        self.assertIsNone(msg_tr._status_msg.edit.call_args.kwargs.get("view"))
+
+        # 2. Non-override follow-up uses cache + anti-hallucination note + attaches rewatch view
+        msg_cache = _make_discord_message(502, f"explain point 2 from {yt_url}", author_id=202, bot_user=self.bot.user)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=False))), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock()) as mock_probe2, \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value="From summary: not listed.")) as mock_llm2:
+            asyncio.run(self.bot.on_message(msg_cache))
+        mock_probe2.assert_not_called()
+        self.assertIsNone(mock_llm2.call_args.kwargs.get("videos"))
+        self.assertIn("[Cached summary", mock_llm2.call_args.args[0])
+        self.assertIn("only have this cached summary", mock_llm2.call_args.args[0])
+        self.assertIn("Re-watch Video", mock_llm2.call_args.args[0])
+        attached_view = msg_cache._status_msg.edit.call_args.kwargs.get("view")
+        self.assertIsInstance(attached_view, bot_mod.CachedMediaRewatchView)
+        self.assertIs(attached_view.target_msg, msg_cache._status_msg)
+        self.assertNotIn("[Cached summary", attached_view.base_prompt)
+
+        # 3. Visual detail request against transcript_only cache upgrades to agentic even if decision suggested transcript_only
+        self.bot._media_cache.clear()
+        self.bot.cache_media_result(
+            [{"dedup_key": yt_key, "label": "Demo", "duration_seconds": 180.0}],
+            kind="video",
+            summary_text="Speaker talks about widgets.",
+            mode="transcript_only",
+        )
+        msg_vis = _make_discord_message(503, f"what chart is shown on screen in {yt_url}?", author_id=203, bot_user=self.bot.user)
+        with patch.object(
+            bot_mod,
+            "decide_message_routing",
+            new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=False, suggested_video_mode="transcript_only")),
+        ), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=meta_ok)), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value="A bar chart showing Q4 growth.")) as mock_llm3:
+            asyncio.run(self.bot.on_message(msg_vis))
+        self.assertTrue(mock_llm3.call_args.kwargs.get("videos"))
+        self.assertEqual(mock_llm3.call_args.kwargs.get("video_mode"), "agentic")
+        self.assertNotIn("[Cached summary", mock_llm3.call_args.args[0])
+
+    def test_cached_media_rewatch_view_normal_and_webhook_and_guards(self):
+        yt_url = "https://www.youtube.com/watch?v=9hE5-98ZeCg"
+        yt_key = media_utils.build_media_dedup_key("video", youtube_id="9hE5-98ZeCg")
+        self.bot.video_processing_mode = "agentic"
+        self.bot.long_response_file_threshold = 200
+        self.bot._media_cache.clear()
+        self.bot.cache_media_result(
+            [{"dedup_key": yt_key, "label": "Keynote", "duration_seconds": 120.0}],
+            kind="video",
+            summary_text="Old brief summary.",
+            mode="agentic",
+        )
+        meta_ok = {"duration_seconds": 120.0, "is_live": False, "is_private_or_unavailable": False, "title": "Keynote"}
+
+        # 1. Normal message path: attach view, reject unauthorized click, execute authorized re-watch in place
+        msg = _make_discord_message(601, yt_url, author_id=301, bot_user=self.bot.user)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=False))), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value="Cached reply text.")):
+            asyncio.run(self.bot.on_message(msg))
+        view = msg._status_msg.edit.call_args.kwargs.get("view")
+        self.assertIsInstance(view, bot_mod.CachedMediaRewatchView)
+        self.assertIs(view.target_msg, msg._status_msg)
+        self.assertEqual(self.bot.get_user_daily_media_usage(301, "video"), 0)
+
+        # Unauthorized click rejected ephemerally without modifying target_msg
+        edits_before = msg._status_msg.edit.await_count
+        intruder = _make_interaction(user_id=999, is_admin=False)
+        asyncio.run(view.handle_rewatch(intruder))
+        intruder.response.send_message.assert_awaited_once()
+        self.assertTrue(intruder.response.send_message.call_args.kwargs.get("ephemeral"))
+        self.assertFalse(view._resolved)
+        self.assertEqual(msg._status_msg.edit.await_count, edits_before)
+
+        # Authorized click edits same target_msg in place, removes button, skips cached summary, updates cache & quota
+        owner = _make_interaction(user_id=301, is_admin=False)
+        with patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=meta_ok)) as mock_probe, \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value="Fresh detailed analysis.")) as mock_llm:
+            asyncio.run(view.handle_rewatch(owner))
+        mock_probe.assert_awaited_once()
+        self.assertTrue(mock_llm.call_args.kwargs.get("videos"))
+        self.assertNotIn("[Cached summary", mock_llm.call_args.args[0])
+        self.assertTrue(view._resolved)
+        new_edits = msg._status_msg.edit.call_args_list[edits_before:]
+        self.assertTrue(any("Re-watching video" in str(c.kwargs.get("content", "")) and c.kwargs.get("view") is None for c in new_edits))
+        self.assertIn("Fresh detailed analysis.", new_edits[-1].kwargs.get("content", ""))
+        self.assertIsNone(new_edits[-1].kwargs.get("view"))
+        self.assertEqual(self.bot._media_cache[yt_key]["summary"], "Fresh detailed analysis.")
+        self.assertEqual(self.bot.get_user_daily_media_usage(301, "video"), 1)
+
+        # 2. Webhook path: edits webhook message in place without sending a second webhook message
+        wh_msg = SimpleNamespace(edit=AsyncMock())
+        wh_calls = []
+        async def _fake_send_wh(**kwargs):
+            wh_calls.append(kwargs)
+            sm = kwargs.get("sent_messages")
+            if isinstance(sm, list):
+                sm.append(wh_msg)
+            return True
+
+        msg_wh = _make_discord_message(602, yt_url, author_id=302, bot_user=self.bot.user)
+        with patch.object(self.bot, "send_via_webhook", side_effect=_fake_send_wh), \
+             patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=False))), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value="Cached persona reply.")):
+            asyncio.run(self.bot.on_message(msg_wh))
+        self.assertEqual(len(wh_calls), 1)
+        wh_view = wh_calls[0].get("view")
+        self.assertIsInstance(wh_view, bot_mod.CachedMediaRewatchView)
+        self.assertIs(wh_view.target_msg, wh_msg)
+
+        long_fresh = "Detailed line. " * 30  # > long_response_file_threshold (200)
+        owner_wh = _make_interaction(user_id=302, is_admin=False)
+        with patch.object(self.bot, "send_via_webhook", side_effect=_fake_send_wh), \
+             patch.object(bot_mod, "probe_youtube_metadata", new=AsyncMock(return_value=meta_ok)), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value=long_fresh)):
+            asyncio.run(wh_view.handle_rewatch(owner_wh))
+        self.assertEqual(len(wh_calls), 1)
+        final_wh_edit = wh_msg.edit.call_args_list[-1]
+        self.assertIsNone(final_wh_edit.kwargs.get("view"))
+        self.assertTrue(final_wh_edit.kwargs.get("attachments"))
+        self.assertEqual(self.bot.get_user_daily_media_usage(302, "video"), 1)
+
+        # 3. on_timeout removes button without overwriting content
+        msg_to = _make_discord_message(603, yt_url, author_id=303, bot_user=self.bot.user)
+        with patch.object(bot_mod, "decide_message_routing", new=AsyncMock(return_value=decision_agent.RoutingDecision(needs_video_processing=False))), \
+             patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value="Cached reply stays.")):
+            asyncio.run(self.bot.on_message(msg_to))
+        to_view = msg_to._status_msg.edit.call_args.kwargs.get("view")
+        self.assertIsInstance(to_view, bot_mod.CachedMediaRewatchView)
+        msg_to._status_msg.edit.reset_mock()
+        asyncio.run(to_view.on_timeout())
+        msg_to._status_msg.edit.assert_awaited_once_with(view=None)
 
 
 if __name__ == "__main__":

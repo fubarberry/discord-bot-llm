@@ -536,6 +536,60 @@ def _is_cacheable_media_response(text: Optional[str]) -> bool:
     return True
 
 
+_TRANSCRIPT_REQUEST_RE = re.compile(
+    r"\b(?:full\s+)?transcripts?\b|\btranscrib(?:e|ing|ed)\b|\bverbatim\b|"
+    r"\bword[\s-]for[\s-]word\b|\bexact\s+quotes?\b|\btimestamp(?:ed|s)?\b|"
+    r"\bcaptions?\b|\bsubtitles?\b",
+    re.IGNORECASE,
+)
+_REWATCH_REQUEST_RE = re.compile(
+    r"\bre-?(?:watch|analy[sz]e|process|check|listen|view)\b|"
+    r"\bwatch\s+(?:it|this|the\s+video)\s+again\b|"
+    r"\bfresh\s+(?:watch|analysis|summary)\b",
+    re.IGNORECASE,
+)
+_VISUAL_DETAIL_REQUEST_RE = re.compile(
+    r"\b(?:on[\s-]?screen|visuals?|slides?|chart|diagram|wearing|"
+    r"look(?:s|ed)?\s+like|show(?:s|n|ing)?|scene|text\s+on\s+screen|"
+    r"background|color|colour)\b",
+    re.IGNORECASE,
+)
+
+
+def _prompt_requires_fresh_video_watch(
+    raw_prompt: str,
+    cached_videos: List[Dict[str, Any]],
+) -> Tuple[bool, Optional[str]]:
+    """
+    Checks whether a non-bare user prompt requires fresh video processing rather than
+    reusing an abbreviated cached summary.
+    Returns (requires_fresh_watch, optional_mode_hint).
+    """
+    if not raw_prompt or not isinstance(raw_prompt, str):
+        return (False, None)
+    non_url_text = re.sub(r'https?://[^\s<>"\'`]+', " ", raw_prompt).strip()
+    if not non_url_text:
+        return (False, None)
+
+    if _TRANSCRIPT_REQUEST_RE.search(non_url_text):
+        return (True, VIDEO_MODE_TRANSCRIPT_ONLY)
+    if _REWATCH_REQUEST_RE.search(non_url_text):
+        return (True, None)
+    if parse_timestamp_clip(non_url_text) is not None:
+        return (True, None)
+
+    if cached_videos:
+        cached_modes = {
+            normalize_video_mode(entry.get("mode"))
+            for entry in cached_videos
+            if isinstance(entry, dict) and entry.get("mode")
+        }
+        if cached_modes and VIDEO_MODE_AGENTIC not in cached_modes and _VISUAL_DETAIL_REQUEST_RE.search(non_url_text):
+            return (True, VIDEO_MODE_AGENTIC)
+
+    return (False, None)
+
+
 def _is_youtube_access_or_restriction_error(
     llm_response: Optional[str],
     is_age_restricted: bool = False,
@@ -1911,6 +1965,481 @@ class VideoFallbackView(_BaseDiscordView):
         )
 
 
+class CachedMediaRewatchView(_BaseDiscordView):
+    """
+    Attaches a one-click '🔄 Re-watch Video' button to replies answered from cached video summary.
+    Clicking removes the button, runs fresh video extraction/analysis, and edits the same reply in place.
+    """
+
+    def __init__(
+        self,
+        bot: Any,
+        channel: Any,
+        author_id: int,
+        guild: Any,
+        message: Any,
+        referenced_message: Any,
+        extra_curr_embeds: Optional[List[Any]],
+        curr_media_info: Dict[str, Any],
+        ref_media_info: Dict[str, Any],
+        raw_prompt: str,
+        base_prompt: str,
+        history: List[Dict[str, str]],
+        current_system_prompt: str,
+        current_prompt_name: str,
+        images: Optional[List[Dict[str, Any]]],
+        routing_decision: Any,
+        cached_video_keys: Optional[List[str]] = None,
+        timeout: float = 300.0,
+        reply_message: Any = None,
+    ):
+        if _BaseDiscordView is not object:
+            try:
+                super().__init__(timeout=timeout)
+            except TypeError:
+                super().__init__()
+                self.timeout = timeout
+        else:
+            self.timeout = timeout
+            self.children: List[Any] = []
+
+        self.bot = bot
+        self.channel = channel
+        self.author_id = author_id
+        self.guild = guild
+        self.message = message
+        self.referenced_message = referenced_message
+        self.extra_curr_embeds = list(extra_curr_embeds or [])
+        self.curr_media_info = curr_media_info
+        self.ref_media_info = ref_media_info
+        self.raw_prompt = raw_prompt or ""
+        self.base_prompt = base_prompt or ""
+        self.history = list(history or [])
+        self.current_system_prompt = current_system_prompt
+        self.current_prompt_name = current_prompt_name
+        self.images = list(images or [])
+        self.routing_decision = routing_decision
+        self.cached_video_keys = list(cached_video_keys or [])
+        self.reply_message = reply_message
+        self.target_msg: Any = None
+        self._resolved = False
+        self.action_buttons: List[Dict[str, Any]] = []
+
+        if not hasattr(self, "children") or self.children is None:
+            self.children = []
+
+        btn_cls = getattr(_DISCORD_UI, "Button", None) if _DISCORD_UI is not None else None
+        style_enum = getattr(discord, "ButtonStyle", None)
+        secondary_style = getattr(style_enum, "secondary", "secondary")
+        label = _truncate_button_label("🔄 Re-watch Video")
+        self.action_buttons.append({
+            "label": label,
+            "custom_id": "video_cache_rewatch",
+            "style": secondary_style,
+            "callback": self.handle_rewatch,
+            "disabled": False,
+        })
+        if btn_cls is not None:
+            try:
+                btn = btn_cls(label=label, style=secondary_style, custom_id="video_cache_rewatch")
+                btn.callback = self.handle_rewatch
+                add_item_fn = getattr(self, "add_item", None)
+                if callable(add_item_fn):
+                    add_item_fn(btn)
+                else:
+                    self.children.append(btn)
+            except Exception as exc:
+                print(f"Warning: Could not attach Discord button '{label}': {exc}")
+
+    def _disable_all_buttons(self) -> None:
+        for child in getattr(self, "children", None) or []:
+            try:
+                child.disabled = True
+            except Exception:
+                pass
+        for desc in self.action_buttons:
+            desc["disabled"] = True
+
+    async def _edit_target(self, content: Optional[str] = None, view: Any = None) -> None:
+        if not self.target_msg:
+            return
+        try:
+            if content is None:
+                await self.target_msg.edit(view=view)
+            else:
+                await self.target_msg.edit(content=content, view=view)
+        except TypeError:
+            if content is not None:
+                try:
+                    await self.target_msg.edit(content=content)
+                except Exception as exc:
+                    print(f"Error editing rewatch target message: {exc}")
+        except Exception as exc:
+            print(f"Error editing rewatch target message: {exc}")
+
+    async def _send_ephemeral(self, interaction: Any, content: str) -> None:
+        resp = getattr(interaction, "response", None)
+        if resp is not None:
+            is_done_fn = getattr(resp, "is_done", None)
+            already_done = bool(is_done_fn()) if callable(is_done_fn) else False
+            if not already_done:
+                send_fn = getattr(resp, "send_message", None)
+                if callable(send_fn):
+                    try:
+                        await send_fn(content, ephemeral=True)
+                        return
+                    except Exception:
+                        pass
+        followup = getattr(interaction, "followup", None)
+        if followup is not None:
+            send_fn = getattr(followup, "send", None)
+            if callable(send_fn):
+                try:
+                    await send_fn(content, ephemeral=True)
+                except Exception:
+                    pass
+
+    async def _defer_interaction(self, interaction: Any) -> None:
+        resp = getattr(interaction, "response", None)
+        if resp is None:
+            return
+        is_done_fn = getattr(resp, "is_done", None)
+        if callable(is_done_fn) and is_done_fn():
+            return
+        defer_fn = getattr(resp, "defer", None)
+        if callable(defer_fn):
+            try:
+                await defer_fn()
+            except Exception:
+                pass
+
+    def _is_authorized(self, interaction: Any) -> bool:
+        user = getattr(interaction, "user", None)
+        if user is None:
+            return False
+        if getattr(user, "id", None) == self.author_id:
+            return True
+        perms = getattr(user, "guild_permissions", None)
+        return getattr(perms, "administrator", False) is True
+
+    async def handle_rewatch(self, interaction: Any) -> None:
+        if not self._is_authorized(interaction):
+            await self._send_ephemeral(
+                interaction,
+                "❌ Only the user who sent this request (or a server Administrator) can re-watch this video.",
+            )
+            return
+        if self._resolved:
+            await self._send_ephemeral(
+                interaction,
+                "ℹ️ This video is already being re-watched or the option timed out.",
+            )
+            return
+
+        clicker = getattr(interaction, "user", None)
+        clicker_id = getattr(clicker, "id", self.author_id)
+
+        if self.bot.llm_provider != "GEMINI":
+            await self._send_ephemeral(
+                interaction,
+                f"⚠️ **Media Processing Unavailable**: Video processing requires **Google Gemini** (currently `{self.bot.llm_provider}`).",
+            )
+            return
+        if self.bot.video_processing_mode == VIDEO_MODE_OFF:
+            await self._send_ephemeral(
+                interaction,
+                "🚫 **Video Processing Disabled**: Video processing is currently turned off by an administrator.",
+            )
+            return
+        allowed_media, role_err = self.bot.can_user_process_media(clicker, self.guild)
+        if not allowed_media:
+            await self._send_ephemeral(interaction, role_err or "🚫 You do not have permission to process video.")
+            return
+        budget = self.bot.get_budget_status()
+        if budget.get("is_exceeded"):
+            await self._send_ephemeral(
+                interaction,
+                "💸 **API Budget Reached**: Spend limit has been reached. Video processing is paused until the budget resets.",
+            )
+            return
+        if clicker_id in self.bot._active_media_users:
+            await self._send_ephemeral(
+                interaction,
+                "⏳ You already have an active audio/video request in progress. Please wait for it to finish.",
+            )
+            return
+        if len(self.bot._active_media_users) >= MAX_GLOBAL_CONCURRENT_MEDIA:
+            await self._send_ephemeral(
+                interaction,
+                f"⏳ The bot is already processing the maximum of **{MAX_GLOBAL_CONCURRENT_MEDIA}** concurrent audio/video requests. Please try again shortly.",
+            )
+            return
+        cd_rem = self.bot.get_user_media_cooldown_remaining(clicker)
+        if cd_rem > 0:
+            await self._send_ephemeral(interaction, f"⏳ Please wait **{cd_rem}s** before sending another audio/video request.")
+            return
+        if self.bot.video_daily_limit <= 0:
+            await self._send_ephemeral(interaction, "🚫 **Video Processing Disabled**: The daily video limit is set to **0** by an administrator.")
+            return
+        used_vid = self.bot.get_user_daily_media_usage(clicker_id, "video")
+        if used_vid >= self.bot.video_daily_limit:
+            await self._send_ephemeral(
+                interaction,
+                f"⏳ **Daily Video Limit Reached**: You have used **{used_vid}/{self.bot.video_daily_limit}** video requests today. Limits reset daily (failed attempts do not count).",
+            )
+            return
+
+        self._resolved = True
+        self._disable_all_buttons()
+        await self._defer_interaction(interaction)
+
+        effective_mode = self.bot.video_processing_mode
+        budget_downgraded = False
+        decision_downgraded = False
+        if budget.get("is_warning") and effective_mode == VIDEO_MODE_AGENTIC:
+            effective_mode = VIDEO_MODE_AUDIO_ONLY
+            budget_downgraded = True
+        if self.routing_decision is not None:
+            effective_mode, decision_downgraded = resolve_downgraded_video_mode(
+                effective_mode,
+                getattr(self.routing_decision, "suggested_video_mode", None),
+            )
+        _, forced_mode = _prompt_requires_fresh_video_watch(self.raw_prompt, [])
+        if forced_mode == VIDEO_MODE_TRANSCRIPT_ONLY:
+            next_mode, was_down = resolve_downgraded_video_mode(effective_mode, VIDEO_MODE_TRANSCRIPT_ONLY)
+            if was_down:
+                effective_mode = next_mode
+                decision_downgraded = True
+
+        if effective_mode == VIDEO_MODE_TRANSCRIPT_ONLY:
+            mode_note = "transcript-only"
+        elif effective_mode == VIDEO_MODE_AUDIO_ONLY:
+            mode_note = "audio-only"
+        else:
+            mode_note = "agentic"
+        qualifiers: List[str] = []
+        if budget_downgraded:
+            qualifiers.append("budget saver")
+        if decision_downgraded:
+            qualifiers.append("auto-downgraded")
+        if qualifiers:
+            mode_note += f" ({', '.join(qualifiers)})"
+
+        await self._edit_target(
+            content=f"🎬 **Re-watching video ({mode_note})...** Checking duration and preparing media.",
+            view=None,
+        )
+
+        self.bot._active_media_users.add(clicker_id)
+        temp_gemini_files: List[str] = []
+        resp_metadata: Dict[str, Any] = {}
+        handed_off_to_view = False
+        try:
+            yt_metadata_fallbacks: List[Dict[str, Any]] = []
+            audio, videos, temp_gemini_files, media_err = await self.bot._extract_audio_and_videos(
+                message=self.message,
+                referenced_message=self.referenced_message,
+                curr_media_info=self.curr_media_info,
+                ref_media_info=self.ref_media_info,
+                want_audio=False,
+                want_video=True,
+                effective_video_mode=effective_mode,
+                extra_curr_embeds=self.extra_curr_embeds,
+                prompt_text=self.raw_prompt,
+                metadata_fallbacks=yt_metadata_fallbacks,
+            )
+            if media_err:
+                await self._edit_target(content=media_err, view=None)
+                return
+
+            metadata_fallback_info = yt_metadata_fallbacks[0] if (not videos and yt_metadata_fallbacks) else None
+            if not videos and metadata_fallback_info is None:
+                await self._edit_target(content="⚠️ Could not locate a video to re-watch.", view=None)
+                return
+
+            run_prompt = self.base_prompt.strip() or "Summarize this video and highlight its key points."
+            if metadata_fallback_info is not None:
+                run_prompt = _build_youtube_metadata_fallback_prompt(
+                    base_prompt=run_prompt,
+                    metadata_text=metadata_fallback_info["metadata_text"],
+                    reason=metadata_fallback_info["reason"],
+                    youtube_url=metadata_fallback_info["url"],
+                )
+                await self._edit_target(
+                    content="📝 **Video restricted — summarizing from public YouTube metadata...**",
+                    view=None,
+                )
+            else:
+                await self._edit_target(
+                    content=f"🎬 **Re-watching video ({mode_note})...** Please hold on, video processing can take a bit longer.",
+                    view=None,
+                )
+
+            async def _update_status(text: str) -> None:
+                await self._edit_target(content=text, view=None)
+
+            llm_kwargs: Dict[str, Any] = {
+                "thinking_enabled": self.bot.thinking_enabled,
+                "history": self.history,
+                "grounding": self.bot.grounding_mode,
+                "status_callback": _update_status,
+                "provider": self.bot.llm_provider,
+                "model": self.bot.get_effective_media_model() if videos else (self.bot.gemini_model if self.bot.llm_provider == "GEMINI" else None),
+                "images": self.images if self.images else None,
+                "metadata": resp_metadata,
+                "temperature": self.bot.temperature,
+                "fallback_model": self.bot.gemini_fallback_model if self.bot.llm_provider == "GEMINI" else None,
+                "timeout": self.bot.gemini_timeout if self.bot.llm_provider == "GEMINI" else None,
+                "fallback_timeout": self.bot.gemini_fallback_timeout if self.bot.llm_provider == "GEMINI" else None,
+                "routing_decision": self.routing_decision,
+            }
+            if videos:
+                llm_kwargs["videos"] = videos
+                llm_kwargs["video_mode"] = effective_mode
+            if audio:
+                llm_kwargs["audio"] = audio
+
+            llm_response = await get_llm_response(run_prompt, self.current_system_prompt, **llm_kwargs)
+
+            if resp_metadata.get("agentic_fallback_required"):
+                pending_files: List[str] = []
+                for fn in list(temp_gemini_files) + list(resp_metadata.get("pending_gemini_files") or []):
+                    if fn and fn not in pending_files:
+                        pending_files.append(fn)
+                fb_view = VideoFallbackView(
+                    bot=self.bot,
+                    channel=self.channel,
+                    author_id=clicker_id,
+                    status_msg=self.target_msg,
+                    prompt=run_prompt,
+                    history=self.history,
+                    current_system_prompt=self.current_system_prompt,
+                    current_prompt_name=self.current_prompt_name,
+                    images=self.images,
+                    audio=audio,
+                    videos=videos,
+                    routing_decision=self.routing_decision,
+                    fallback_info=resp_metadata["agentic_fallback_required"],
+                    pending_gemini_files=pending_files,
+                    reply_message=self.reply_message,
+                )
+                handed_off_to_view = True
+                prompt_text = llm_response or "⚠️ Agentic Video Mode is unavailable for this request."
+                await self._edit_target(content=prompt_text, view=fb_view)
+                return
+
+            finalize_videos = videos
+            if (
+                metadata_fallback_info is not None
+                and isinstance(llm_response, str)
+                and llm_response.strip()
+                and not llm_response.strip().startswith("⚠️")
+            ):
+                llm_response = (
+                    llm_response.rstrip()
+                    + "\n\n"
+                    + _format_youtube_metadata_fallback_footer(
+                        metadata_fallback_info["reason"],
+                        bool(self.bot.get_youtube_api_key()),
+                    )
+                )
+                finalize_videos = []
+            elif videos:
+                yt_vid = next(
+                    (
+                        v for v in videos
+                        if isinstance(v, dict)
+                        and v.get("is_youtube")
+                        and isinstance(v.get("youtube_meta"), dict)
+                    ),
+                    None,
+                )
+                if yt_vid is not None:
+                    yt_meta = yt_vid["youtube_meta"]
+                    is_age = bool(yt_meta.get("is_age_restricted"))
+                    if _is_youtube_access_or_restriction_error(llm_response, is_age_restricted=is_age):
+                        meta_text = format_youtube_public_metadata(yt_meta)
+                        if meta_text:
+                            fb_reason = "age_restricted" if is_age else "restricted"
+                            await self._edit_target(
+                                content="📝 **Video restricted by API — falling back to public YouTube metadata...**",
+                                view=None,
+                            )
+                            fb_prompt = _build_youtube_metadata_fallback_prompt(
+                                base_prompt=run_prompt,
+                                metadata_text=meta_text,
+                                reason=fb_reason,
+                                youtube_url=yt_vid.get("uri") or yt_meta.get("canonical_url") or "",
+                            )
+                            fb_resp = await get_llm_response(
+                                fb_prompt,
+                                self.current_system_prompt,
+                                thinking_enabled=self.bot.thinking_enabled,
+                                history=self.history,
+                                grounding=self.bot.grounding_mode,
+                                status_callback=_update_status,
+                                provider=self.bot.llm_provider,
+                                model=self.bot.gemini_model if self.bot.llm_provider == "GEMINI" else None,
+                                images=None,
+                                metadata=resp_metadata,
+                                temperature=self.bot.temperature,
+                                fallback_model=self.bot.gemini_fallback_model if self.bot.llm_provider == "GEMINI" else None,
+                                timeout=self.bot.gemini_timeout if self.bot.llm_provider == "GEMINI" else None,
+                                fallback_timeout=self.bot.gemini_fallback_timeout if self.bot.llm_provider == "GEMINI" else None,
+                                routing_decision=self.routing_decision,
+                            )
+                            if isinstance(fb_resp, str) and fb_resp.strip() and not fb_resp.strip().startswith("⚠️"):
+                                llm_response = (
+                                    fb_resp.rstrip()
+                                    + "\n\n"
+                                    + _format_youtube_metadata_fallback_footer(
+                                        fb_reason,
+                                        bool(self.bot.get_youtube_api_key()),
+                                    )
+                                )
+                                finalize_videos = []
+
+            await self.bot._finalize_and_deliver_response(
+                channel=self.channel,
+                author_id=clicker_id,
+                status_msg=self.target_msg,
+                prompt=run_prompt,
+                llm_response=llm_response,
+                resp_metadata=resp_metadata,
+                routing_decision=self.routing_decision,
+                current_system_prompt=self.current_system_prompt,
+                current_prompt_name=self.current_prompt_name,
+                images=self.images,
+                audio=audio,
+                videos=finalize_videos,
+                budget_downgraded=budget_downgraded,
+                used_cached_media=False,
+                decision_downgraded=decision_downgraded,
+                reply_message=self.reply_message,
+                user_prompt=self.raw_prompt,
+                edit_in_place_msg=self.target_msg,
+            )
+        except Exception as exc:
+            print(f"Error in CachedMediaRewatchView action: {exc}")
+            await self._edit_target(content=f"⚠️ An unexpected error occurred: {exc}", view=None)
+        finally:
+            self.bot._active_media_users.discard(clicker_id)
+            if not handed_off_to_view:
+                cleanup_list: List[str] = []
+                for fn in list(temp_gemini_files) + list(resp_metadata.get("pending_gemini_files") or []):
+                    if fn and fn not in cleanup_list:
+                        cleanup_list.append(fn)
+                if cleanup_list:
+                    await self.bot._cleanup_gemini_files(cleanup_list)
+
+    async def on_timeout(self) -> None:
+        if self._resolved:
+            return
+        self._resolved = True
+        self._disable_all_buttons()
+        await self._edit_target(content=None, view=None)
+
+
 class LLMBot(commands.Bot):
     """
     A Discord bot that uses slash commands to interact with a configured LLM.
@@ -2291,8 +2820,10 @@ class LLMBot(commands.Bot):
         prompt_name: Optional[str] = None,
         file_bytes: Optional[bytes] = None,
         filename: Optional[str] = None,
+        view: Any = None,
+        sent_messages: Optional[List[Any]] = None,
     ) -> bool:
-        """Sends a response via webhook with optional custom avatar, username, and file attachment. Returns True if successful."""
+        """Sends a response via webhook with optional custom avatar, username, file attachment, and view. Returns True if successful."""
         try:
             local_avatar_bytes = None
             local_file_path = None
@@ -2373,7 +2904,18 @@ class LLMBot(commands.Bot):
                             io.BytesIO(file_bytes),
                             filename=filename or "generated_image.png",
                         )
-                    await target_wh.send(content=part, **send_kwargs)
+                    if view is not None and part_idx == len(parts) - 1:
+                        send_kwargs["view"] = view
+                    try:
+                        sent_msg = await target_wh.send(content=part, **send_kwargs)
+                    except TypeError:
+                        if "view" in send_kwargs:
+                            send_kwargs.pop("view", None)
+                            sent_msg = await target_wh.send(content=part, **send_kwargs)
+                        else:
+                            raise
+                    if sent_messages is not None and sent_msg is not None:
+                        sent_messages.append(sent_msg)
                     sent_count += 1
 
             try:
@@ -2397,6 +2939,11 @@ class LLMBot(commands.Bot):
                 await _send_parts(webhook, clean_avatar_url)
                 return True
             except discord.HTTPException as e:
+                # If a component view was requested and Discord rejected it (e.g. legacy non-app webhook),
+                # let caller fall back to status_msg so the interactive button isn't silently dropped.
+                if view is not None and sent_count == 0:
+                    print(f"Webhook send with view failed ({e}); falling back to regular message.")
+                    return False
                 # If avatar_url was rejected (e.g. invalid URL, 404), retry without avatar_url
                 if clean_avatar_url:
                     print(f"Webhook send failed with avatar '{clean_avatar_url}' ({e}). Retrying with default avatar...")
@@ -3615,6 +4162,8 @@ class LLMBot(commands.Bot):
         decision_downgraded: bool = False,
         reply_message: Any = None,
         user_prompt: Optional[str] = None,
+        rewatch_view: Any = None,
+        edit_in_place_msg: Any = None,
     ) -> None:
         """
         Records usage/cost metadata, updates text-only conversation history, increments
@@ -3857,6 +4406,67 @@ class LLMBot(commands.Bot):
         if not avatar_url and self.user and hasattr(self.user, "display_avatar") and self.user.display_avatar:
             avatar_url = self.user.display_avatar.url
 
+        async def _edit_msg(target_msg: Any, content: str, view: Any = None, attachments: Any = None) -> bool:
+            if not target_msg:
+                return False
+            edit_kwargs: Dict[str, Any] = {"content": content, "view": view}
+            if attachments is not None:
+                edit_kwargs["attachments"] = attachments
+            try:
+                await target_msg.edit(**edit_kwargs)
+                return True
+            except TypeError:
+                edit_kwargs.pop("view", None)
+                if attachments is not None:
+                    try:
+                        await target_msg.edit(**edit_kwargs)
+                        return True
+                    except TypeError:
+                        return False
+                try:
+                    await target_msg.edit(content=content)
+                    return True
+                except Exception as exc:
+                    print(f"Error editing message: {exc}")
+                    return False
+            except Exception as exc:
+                if attachments is not None:
+                    print(f"Error editing message with attachments ({exc}); will send file separately.")
+                    return False
+                print(f"Error editing message: {exc}")
+                return False
+
+        if edit_in_place_msg is not None:
+            if will_attach_file:
+                attachment_bytes = clean_body.encode("utf-8")
+                summary_content = _build_long_response_message(
+                    clean_body,
+                    attachment_filename,
+                    footer_lines,
+                    reason=attach_reason or "length",
+                )
+                out_file = discord.File(io.BytesIO(attachment_bytes), filename=attachment_filename)
+                edited_with_file = await _edit_msg(
+                    edit_in_place_msg,
+                    summary_content,
+                    view=None,
+                    attachments=[out_file],
+                )
+                if not edited_with_file:
+                    await _edit_msg(edit_in_place_msg, summary_content, view=None)
+                    await channel.send(
+                        file=discord.File(io.BytesIO(attachment_bytes), filename=attachment_filename),
+                    )
+                return
+            if len(discord_response) > 2000:
+                parts = chunk_discord_message(discord_response, max_len=2000)
+                await _edit_msg(edit_in_place_msg, parts[0], view=None)
+                for part in parts[1:]:
+                    await channel.send(part)
+            else:
+                await _edit_msg(edit_in_place_msg, discord_response, view=None)
+            return
+
         if will_attach_file:
             attachment_bytes = clean_body.encode("utf-8")
             summary_content = _build_long_response_message(
@@ -3865,29 +4475,61 @@ class LLMBot(commands.Bot):
                 footer_lines,
                 reason=attach_reason or "length",
             )
-            sent_via_webhook = await self.send_via_webhook(
-                channel=channel,
-                content=summary_content,
-                username=webhook_username,
-                avatar_url=avatar_url,
-                prompt_name=current_prompt_name,
-                file_bytes=attachment_bytes,
-                filename=attachment_filename,
-            )
-            if not sent_via_webhook:
+            wh_kwargs: Dict[str, Any] = {
+                "channel": channel,
+                "content": summary_content,
+                "username": webhook_username,
+                "avatar_url": avatar_url,
+                "prompt_name": current_prompt_name,
+                "file_bytes": attachment_bytes,
+                "filename": attachment_filename,
+            }
+            wh_msgs: List[Any] = []
+            if rewatch_view is not None:
+                wh_kwargs["view"] = rewatch_view
+                wh_kwargs["sent_messages"] = wh_msgs
+            sent_via_webhook = await self.send_via_webhook(**wh_kwargs)
+            if sent_via_webhook:
+                if rewatch_view is not None and wh_msgs:
+                    rewatch_view.target_msg = wh_msgs[-1]
+            else:
                 out_file = discord.File(io.BytesIO(attachment_bytes), filename=attachment_filename)
                 reply_fn = getattr(reply_message, "reply", None) if reply_message is not None else None
+                sent_obj = None
                 if callable(reply_fn):
                     try:
-                        await reply_fn(content=summary_content, file=out_file, mention_author=False)
+                        r_kwargs: Dict[str, Any] = {"content": summary_content, "file": out_file, "mention_author": False}
+                        if rewatch_view is not None:
+                            r_kwargs["view"] = rewatch_view
+                        try:
+                            sent_obj = await reply_fn(**r_kwargs)
+                        except TypeError:
+                            r_kwargs.pop("view", None)
+                            sent_obj = await reply_fn(**r_kwargs)
                     except Exception as reply_err:
                         print(f"Could not reply with text attachment; falling back to channel.send: {reply_err}")
-                        await channel.send(
-                            content=summary_content,
-                            file=discord.File(io.BytesIO(attachment_bytes), filename=attachment_filename),
-                        )
+                        c_kwargs: Dict[str, Any] = {
+                            "content": summary_content,
+                            "file": discord.File(io.BytesIO(attachment_bytes), filename=attachment_filename),
+                        }
+                        if rewatch_view is not None:
+                            c_kwargs["view"] = rewatch_view
+                        try:
+                            sent_obj = await channel.send(**c_kwargs)
+                        except TypeError:
+                            c_kwargs.pop("view", None)
+                            sent_obj = await channel.send(**c_kwargs)
                 else:
-                    await channel.send(content=summary_content, file=out_file)
+                    c_kwargs = {"content": summary_content, "file": out_file}
+                    if rewatch_view is not None:
+                        c_kwargs["view"] = rewatch_view
+                    try:
+                        sent_obj = await channel.send(**c_kwargs)
+                    except TypeError:
+                        c_kwargs.pop("view", None)
+                        sent_obj = await channel.send(**c_kwargs)
+                if rewatch_view is not None and sent_obj is not None:
+                    rewatch_view.target_msg = sent_obj
             if status_msg:
                 try:
                     await status_msg.delete()
@@ -3895,15 +4537,22 @@ class LLMBot(commands.Bot):
                     pass
             return
 
-        sent_via_webhook = await self.send_via_webhook(
-            channel=channel,
-            content=discord_response,
-            username=webhook_username,
-            avatar_url=avatar_url,
-            prompt_name=current_prompt_name
-        )
+        wh_kwargs = {
+            "channel": channel,
+            "content": discord_response,
+            "username": webhook_username,
+            "avatar_url": avatar_url,
+            "prompt_name": current_prompt_name,
+        }
+        wh_msgs = []
+        if rewatch_view is not None:
+            wh_kwargs["view"] = rewatch_view
+            wh_kwargs["sent_messages"] = wh_msgs
+        sent_via_webhook = await self.send_via_webhook(**wh_kwargs)
 
         if sent_via_webhook:
+            if rewatch_view is not None and wh_msgs:
+                rewatch_view.target_msg = wh_msgs[-1]
             if status_msg:
                 try:
                     await status_msg.delete()
@@ -3914,17 +4563,45 @@ class LLMBot(commands.Bot):
                 if len(discord_response) > 2000:
                     parts = chunk_discord_message(discord_response, max_len=2000)
                     await _edit_status_plain(parts[0])
-                    for part in parts[1:]:
-                        await channel.send(part)
+                    for idx, part in enumerate(parts[1:], start=1):
+                        if rewatch_view is not None and idx == len(parts) - 1:
+                            try:
+                                sent_obj = await channel.send(part, view=rewatch_view)
+                            except TypeError:
+                                sent_obj = await channel.send(part)
+                            if sent_obj is not None:
+                                rewatch_view.target_msg = sent_obj
+                        else:
+                            await channel.send(part)
                 else:
-                    await _edit_status_plain(discord_response)
+                    if rewatch_view is not None:
+                        await _edit_msg(status_msg, discord_response, view=rewatch_view)
+                        rewatch_view.target_msg = status_msg
+                    else:
+                        await _edit_status_plain(discord_response)
             else:
                 if len(discord_response) > 2000:
                     parts = chunk_discord_message(discord_response, max_len=2000)
-                    for part in parts:
-                        await channel.send(part)
+                    for idx, part in enumerate(parts):
+                        if rewatch_view is not None and idx == len(parts) - 1:
+                            try:
+                                sent_obj = await channel.send(part, view=rewatch_view)
+                            except TypeError:
+                                sent_obj = await channel.send(part)
+                            if sent_obj is not None:
+                                rewatch_view.target_msg = sent_obj
+                        else:
+                            await channel.send(part)
                 else:
-                    await channel.send(discord_response)
+                    if rewatch_view is not None:
+                        try:
+                            sent_obj = await channel.send(discord_response, view=rewatch_view)
+                        except TypeError:
+                            sent_obj = await channel.send(discord_response)
+                        if sent_obj is not None:
+                            rewatch_view.target_msg = sent_obj
+                    else:
+                        await channel.send(discord_response)
 
     def can_user_generate_images(self, user: Any, guild: Any) -> Tuple[bool, Optional[str]]:
         """
@@ -4797,15 +5474,21 @@ class LLMBot(commands.Bot):
                 )
                 bare_audio_prompt = (not raw_words) or all(w in aud_url_set for w in raw_words)
 
+                force_fresh_video = False
+                forced_video_mode: Optional[str] = None
                 if self.video_processing_mode == VIDEO_MODE_OFF or not media_context["has_video_candidates"]:
                     should_process_video = False
-                elif routing_decision is not None:
-                    should_process_video = bool(getattr(routing_decision, "needs_video_processing", False))
-                    if bare_video_prompt and not forwarded_caption and has_unprocessed_curr_video:
-                        should_process_video = True
                 else:
-                    # Decision failed: fail-closed for referenced or already-processed video
-                    should_process_video = has_unprocessed_curr_video
+                    force_fresh_video, forced_video_mode = _prompt_requires_fresh_video_watch(raw_prompt, cached_videos)
+                    if routing_decision is not None:
+                        should_process_video = bool(getattr(routing_decision, "needs_video_processing", False))
+                        if bare_video_prompt and not forwarded_caption and has_unprocessed_curr_video:
+                            should_process_video = True
+                    else:
+                        # Decision failed: fail-closed for referenced or already-processed video
+                        should_process_video = has_unprocessed_curr_video
+                    if not should_process_video and not bare_video_prompt and force_fresh_video:
+                        should_process_video = True
 
                 if not media_context["has_audio_candidates"]:
                     should_process_audio = False
@@ -4884,6 +5567,22 @@ class LLMBot(commands.Bot):
                             effective_video_mode,
                             getattr(routing_decision, "suggested_video_mode", None),
                         )
+                    if should_process_video and forced_video_mode == VIDEO_MODE_TRANSCRIPT_ONLY:
+                        next_mode, was_down = resolve_downgraded_video_mode(
+                            effective_video_mode,
+                            VIDEO_MODE_TRANSCRIPT_ONLY,
+                        )
+                        if was_down:
+                            effective_video_mode = next_mode
+                            decision_downgraded = True
+                    elif (
+                        should_process_video
+                        and forced_video_mode == VIDEO_MODE_AGENTIC
+                        and self.video_processing_mode == VIDEO_MODE_AGENTIC
+                        and not budget_downgraded
+                    ):
+                        effective_video_mode = VIDEO_MODE_AGENTIC
+                        decision_downgraded = False
                     if message.author.id in self._active_media_users:
                         await status_msg.edit(
                             content="⏳ You already have an active audio/video request in progress. Please wait for it to finish."
@@ -5113,8 +5812,12 @@ class LLMBot(commands.Bot):
                     if curr_embed_text:
                         prompt_parts.append(f"[Embedded content in message:\n{curr_embed_text}]")
 
+                    prompt_parts_without_cache = list(prompt_parts)
+                    original_user_question = user_question
+                    used_cached_video = False
                     cached_default_instruction: Optional[str] = None
                     if self.video_processing_mode != VIDEO_MODE_OFF and not should_process_video and not videos and cached_videos:
+                        injected_video_cache = False
                         for cv in cached_videos:
                             c_sum = cv.get("summary")
                             if not isinstance(c_sum, str) or not c_sum.strip():
@@ -5127,7 +5830,14 @@ class LLMBot(commands.Bot):
                                 f"[Cached summary from earlier analysis of video \"{c_lbl}\" ({c_mode}, {dur_str}):\n{c_sum.strip()}]"
                             )
                             used_cached_media = True
-                        if used_cached_media:
+                            injected_video_cache = True
+                            used_cached_video = True
+                        if injected_video_cache:
+                            prompt_parts.append(
+                                "[Note: You only have this cached summary, not the full video. "
+                                "Answer strictly from this summary and conversation history without inventing unseen details; "
+                                "if the requested details aren't in the summary, say so and mention the 🔄 Re-watch Video button below.]"
+                            )
                             q_words = [re.sub(r'[.,;:!?)]+$', '', w) for w in user_question.split()]
                             if not q_words or all(is_youtube_url(w) or w in vid_url_set for w in q_words):
                                 user_question = ""
@@ -5171,6 +5881,22 @@ class LLMBot(commands.Bot):
                         prompt_parts.append(default_embed_instruction)
                     elif forwarded_caption:
                         prompt_parts.append("Describe this image and comment on the forwarded message.")
+
+                    clean_rewatch_q_words = [
+                        w for w in original_user_question.split()
+                        if (
+                            re.sub(r'[.,;:!?)]+$', '', w) not in vid_url_set
+                            and not _url_matches_video_embed_page(re.sub(r'[.,;:!?)]+$', '', w), vid_page_urls)
+                            and not is_youtube_url(re.sub(r'[.,;:!?)]+$', '', w))
+                        )
+                    ]
+                    rewatch_question = original_user_question.strip() if clean_rewatch_q_words else ""
+                    rewatch_prompt_parts = list(prompt_parts_without_cache)
+                    if rewatch_question:
+                        rewatch_prompt_parts.append(rewatch_question)
+                    elif curr_embed_text or ref_embed_text:
+                        rewatch_prompt_parts.append("Summarize this video and highlight its key points.")
+                    base_prompt_without_cache = "\n\n".join(rewatch_prompt_parts)
 
                     prompt = "\n\n".join(prompt_parts)
 
@@ -5387,6 +6113,35 @@ class LLMBot(commands.Bot):
                                         )
                                         finalize_videos = []
 
+                    rewatch_view = None
+                    if (
+                        used_cached_video
+                        and not finalize_videos
+                        and self.video_processing_mode != VIDEO_MODE_OFF
+                        and self.llm_provider == "GEMINI"
+                        and media_context["has_video_candidates"]
+                    ):
+                        rewatch_view = CachedMediaRewatchView(
+                            bot=self,
+                            channel=message.channel,
+                            author_id=message.author.id,
+                            guild=getattr(message, "guild", None),
+                            message=message,
+                            referenced_message=referenced_message,
+                            extra_curr_embeds=extra_curr_embeds,
+                            curr_media_info=curr_media_info,
+                            ref_media_info=ref_media_info,
+                            raw_prompt=raw_prompt,
+                            base_prompt=base_prompt_without_cache,
+                            history=history,
+                            current_system_prompt=current_system_prompt,
+                            current_prompt_name=current_prompt_name,
+                            images=images,
+                            routing_decision=routing_decision,
+                            cached_video_keys=all_v_keys,
+                            reply_message=message,
+                        )
+
                     await self._finalize_and_deliver_response(
                         channel=message.channel,
                         author_id=message.author.id,
@@ -5405,6 +6160,7 @@ class LLMBot(commands.Bot):
                         decision_downgraded=decision_downgraded,
                         reply_message=message,
                         user_prompt=raw_prompt,
+                        rewatch_view=rewatch_view,
                     )
                 finally:
                     if media_guard_active:

@@ -204,13 +204,15 @@ def format_media_context_summary(media_context: Optional[Dict[str, Any]]) -> str
                 "- Note: A cached summary exists from an earlier analysis of the referenced/linked video(s). "
                 f"Cached summary snippet: {' | '.join(snippets)}. "
                 "Set video_processing=false ONLY if that summary already accurately and completely answers the user's question; "
-                "set video_processing=true if the user asks for details not covered or asks to re-analyze the video."
+                "ALWAYS set video_processing=true for requests asking for a transcript, exact quotes, timestamps, visual details, "
+                "or any specific information not explicitly present in that short snippet, or when asked to re-analyze the video."
             )
         else:
             lines.append(
                 "- Note: The referenced/linked video(s) were already processed earlier in this conversation. "
                 "Set video_processing=false ONLY if existing conversation context already accurately and completely answers "
-                "the user's question; set video_processing=true if the user asks for details not covered or asks to re-analyze the video."
+                "the user's question; ALWAYS set video_processing=true for requests asking for a transcript, exact quotes, "
+                "timestamps, visual details, or details not covered, or when asked to re-analyze the video."
             )
 
     already_aud = media_context.get("already_processed_audio")
@@ -640,9 +642,11 @@ def _build_decision_system_prompt(
 
     if has_video and allow_video:
         already_vid = (
-            " Note: A prior/cached summary exists for the referenced/linked video(s); "
-            "return false ONLY if that summary already accurately and completely answers the user's question, "
-            "and return true if the user asks for details not covered or asks to re-analyze the video."
+            " Note: A prior/cached summary exists, which is only an abbreviated snippet; "
+            "MUST return true whenever the user asks a new, deeper, or specific question "
+            "(transcript, captions, exact quotes, timestamps, visual/on-screen details, checking if something was mentioned, "
+            "or re-watching), and return false ONLY for casual chat unrelated to video contents, bare reposts of an already-summarized video, "
+            "or follow-ups completely answered word-for-word by the existing context/cache."
             if video_already_processed
             else ""
         )
@@ -651,21 +655,22 @@ def _build_decision_system_prompt(
             "explain, transcribe, fact-check, or answer questions about an attached/linked/replied-to video or "
             "YouTube link (or sent a bare video/YouTube link mentioning the bot with no text AND it was not already "
             "processed in history, or when a prior/cached summary is incomplete or does not answer the user's question). "
-            "false for casual/unrelated chat, mentioning a link without asking the bot to watch/analyze it, "
-            "or follow-ups completely and accurately answered by existing context/cache."
+            "false ONLY for casual/unrelated chat, mentioning a link without asking the bot to watch/analyze it, "
+            "bare reposts of an already-summarized video, or follow-ups completely answered word-for-word by existing context/cache."
             f"{already_vid}\n"
         )
         schema_fields.append('"video_processing": true/false')
         if ask_video_mode:
             extra_rules += (
-                '- video_mode: if video_processing is true, pick the lowest-cost sufficient mode from '
-                '"transcript_only", "audio_only", or "agentic"; otherwise null.\n'
-                '  * "transcript_only": transcripts, timestamped transcripts, captions, exact quotes, spoken words, '
-                'or purely speech/dialogue Q&A/summaries needing neither visual frames nor audio tone/music.\n'
-                '  * "audio_only": music, lyrics, singing, sound effects, background audio, tone/emotion, accents, '
-                'or speaker voice distinction without needing visual frames.\n'
-                '  * "agentic": visual content (on-screen text, slides, code, charts, objects, people, actions, scenes) '
-                'or general open-ended video analysis / bare video links where visual details may matter.\n'
+                '- video_mode: if video_processing is true, default to "agentic" for general video summaries, '
+                'explanations, and "what happens" questions; only downgrade to "transcript_only" or "audio_only" '
+                'when the request clearly only needs that layer; otherwise null.\n'
+                '  * "agentic": default for general video summaries, explanations, "what happens in this video", '
+                'visual content (on-screen text, slides, code, charts, objects, people, actions, scenes), or bare video links.\n'
+                '  * "audio_only": ONLY when the user specifically asks about music, lyrics, singing, sound effects, '
+                'background audio, tone/emotion, or accents without needing visual frames.\n'
+                '  * "transcript_only": ONLY when the user explicitly asks for a transcript, timestamped transcript, '
+                'captions/subtitles, or verbatim spoken quotes/exact wording (do NOT use for general video summaries or "what happens" questions).\n'
             )
             schema_fields.append('"video_mode": "agentic"|"audio_only"|"transcript_only"|null')
 
@@ -802,8 +807,9 @@ def _build_decisions_api_questions(
 
     if has_video and allow_video:
         vid_note = (
-            " Note: A prior/cached summary already exists for the referenced/linked video(s); "
-            "answer true if the user asks for details not covered or asks to re-analyze the video."
+            " Note: A prior/cached summary already exists, which is only an abbreviated snippet; "
+            "answer true whenever the user asks a new, deeper, or specific question (transcript, captions, "
+            "exact quotes, timestamps, visual/on-screen details, checking if something was mentioned, or re-watching)."
             if video_already_processed
             else ""
         )
@@ -817,12 +823,14 @@ def _build_decisions_api_questions(
                 "true_description": (
                     "The user asks what happens in, or asks to watch, summarize, describe, explain, transcribe, "
                     "fact-check, or answer questions about an attached/linked/replied-to video or YouTube link "
-                    "(or when a prior/cached summary is incomplete or does not answer the user's question), "
+                    "(or when a prior/cached summary is incomplete or does not answer the user's question, "
+                    "including transcripts, captions, exact quotes, timestamps, visual/on-screen details, or re-watching), "
                     "or sent a bare video/YouTube link mentioning the bot with no text AND it was not already processed in history."
                 ),
                 "false_description": (
                     "Casual/unrelated chat, mentioning a link without asking the bot to watch/analyze it, "
-                    "OR a follow-up completely and accurately answered by existing context/cache without re-processing the video."
+                    "bare reposts of an already-summarized video, OR a follow-up completely answered word-for-word "
+                    "by existing context/cache without re-processing the video."
                 ),
             },
         }
@@ -830,21 +838,23 @@ def _build_decisions_api_questions(
             questions["video_processing_mode"] = {
                 "type": "choice",
                 "instructions": (
-                    "If the video needs to be processed, which lowest-cost video processing mode is sufficient "
-                    "to accurately answer the user's request?"
+                    "If the video needs to be processed, which video processing mode should be used? "
+                    "Default to 'agentic' for general summaries and open-ended questions; only downgrade to "
+                    "'transcript_only' or 'audio_only' when the user's request clearly only needs that layer."
                 ),
                 "criteria": {
                     "agentic": (
-                        "Needs visual content (on-screen text, slides, code, charts, objects, people, actions, "
-                        "or scenes), or is a general open-ended video analysis / bare video link where visual details may matter."
+                        "Default for general video summaries, explanations, 'what happens in this video', "
+                        "visual content (on-screen text, slides, code, charts, objects, people, actions, scenes), "
+                        "or bare video links."
                     ),
                     "audio_only": (
-                        "Needs music, lyrics, singing, sound effects, background audio, tone/emotion, accents, "
-                        "or speaker voice distinction without needing visual frames."
+                        "ONLY when the user specifically asks about music, lyrics, singing, sound effects, "
+                        "background audio, tone/emotion, or accents without needing visual frames."
                     ),
                     "transcript_only": (
-                        "Only needs transcripts, timestamped transcripts, captions, exact quotes, spoken words, "
-                        "or purely speech/dialogue Q&A or summaries needing neither visual frames nor audio tone/music."
+                        "ONLY when the user explicitly asks for a transcript, timestamped transcript, captions/subtitles, "
+                        "or verbatim spoken quotes/exact wording (NOT for general video summaries)."
                     ),
                 },
             }
