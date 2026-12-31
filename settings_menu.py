@@ -177,7 +177,7 @@ def _dedupe_models(candidates: Sequence[Optional[str]], limit: int = 25) -> List
 
 def _format_long_output_summary(threshold: int) -> str:
     if threshold > 0:
-        return f"`.txt` if `>{threshold:,}` chars or file task"
+        return f"`.md`/code if `>{threshold:,}` chars or file task"
     return "Disabled (split messages)"
 
 
@@ -1683,7 +1683,7 @@ class SettingsMenuView(_BaseDiscordView):
                 },
                 {
                     "key": "long_output",
-                    "label": "Long Output .txt Chars (0 or 500-20000)",
+                    "label": "Long Output File Chars (0 or 500-20000)",
                     "default": str(getattr(self.bot, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_THRESHOLD)),
                     "placeholder": "4000 (0 disables)",
                     "max_length": 16,

@@ -66,14 +66,26 @@ _EXISTING_PFP_REF_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FILE_TARGET_NOUN_RE = (
+    r"(?:"
+    r"(?:plain\s+)?text\s+file|"
+    r"markdown\s+file|"
+    r"(?:code|script|source|data|config)\s+file|"
+    r"\.(?:txt|md|py|js|ts|json|csv|yaml|yml|html|css|sql|sh|xml|srt|vtt)(?:\s+file)?|"
+    r"(?:txt|md|py|json|csv|yaml|html|sql|srt|vtt)\s+file|"
+    r"file\s+attachment|"
+    r"downloadable\s+file"
+    r")"
+)
+
 _FILE_OUTPUT_REQUEST_RE = re.compile(
     r"(?:"
     r"\b(?:put|export|send|attach|give|output|provide|deliver|return)\b"
     r"(?:[^.!?\n]{0,60}?)"
-    r"\b(?:as|in|into|to)\s+(?:a\s+)?(?:text\s+file|\.txt(?:\s+file)?|txt\s+file|file\s+attachment|downloadable\s+file)\b|"
+    rf"\b(?:as|in|into|to)\s+(?:a\s+)?{_FILE_TARGET_NOUN_RE}\b|"
     r"\bsave\s+(?:this|it|that|your\s+(?:response|output|reply|answer)|the\s+(?:response|output|reply|answer|result|transcript|code|script|program|list))\s+"
-    r"(?:as|in|into|to)\s+(?:a\s+)?(?:text\s+file|\.txt(?:\s+file)?|txt\s+file|file\s+attachment|downloadable\s+file)\b|"
-    r"\b(?:as|into)\s+a\s+(?:text\s+file|\.txt(?:\s+file)?|txt\s+file|downloadable\s+file|file\s+attachment)\b|"
+    rf"(?:as|in|into|to)\s+(?:a\s+)?{_FILE_TARGET_NOUN_RE}\b|"
+    rf"\b(?:as|into)\s+a\s+{_FILE_TARGET_NOUN_RE}\b|"
     r"\battach\b(?:[^.!?\n]{0,40}?)\bas\s+a\s+file\b"
     r")",
     re.IGNORECASE,
@@ -99,8 +111,8 @@ def prompt_requests_pfp_edit(prompt: Optional[str]) -> bool:
 
 def prompt_requests_file_output(prompt: Optional[str]) -> bool:
     """
-    Detects explicit natural-language requests to deliver the bot's output as a text file attachment
-    (e.g. 'put this in a text file', 'export as a .txt file', 'attach this as a file').
+    Detects explicit natural-language requests to deliver the bot's output as a file attachment
+    (e.g. 'put this in a markdown file', 'export as a .txt file', 'send as a .py file', 'attach this as a file').
     """
     if not prompt or not isinstance(prompt, str):
         return False
@@ -922,11 +934,11 @@ def _build_decisions_api_questions(
             "type": "noul",
             "instructions": (
                 "Does the user's request specifically benefit from delivering the response as an attached "
-                "downloadable text file rather than regular inline Discord chat messages?"
+                "downloadable file (.md, code/data file, or .txt) rather than regular inline Discord chat messages?"
             ),
             "criteria": {
                 "true_description": (
-                    "The user explicitly asks for a text file/attachment/export (e.g., 'put this in a .txt file', "
+                    "The user explicitly asks for a file/attachment/export (e.g., 'put this in a .md/.txt file', "
                     "'export as a file'), OR asks to write a complete program, script, or full source/config/data "
                     "file (JSON/CSV/YAML/SQL/HTML), OR asks to transcribe audio/video or produce a verbatim "
                     "transcript, captions, or subtitles where an external file is genuinely more useful to save or copy."

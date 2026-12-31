@@ -2197,17 +2197,17 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
 
         self.assertEqual(mock_dec.call_args.kwargs["configured_video_mode"], "agentic")
         self.assertEqual(mock_llm.call_args.kwargs["video_mode"], "transcript_only")
-        # Reply called twice: first for early status, second for final .txt attachment reply
+        # Reply called twice: first for early status, second for final .md attachment reply
         self.assertEqual(msg_nw.reply.call_count, 2)
         final_kwargs = msg_nw.reply.call_args_list[1].kwargs
         self.assertLessEqual(len(final_kwargs["content"]), 2000)
         self.assertIn("transcript-only mode (clip 12:00–14:00) (auto-downgraded)", final_kwargs["content"])
-        self.assertIn("transcript_deep_dive_talk.txt", final_kwargs["content"])
-        self.assertEqual(final_kwargs["file"].filename, "transcript_deep_dive_talk.txt")
+        self.assertIn("transcript_deep_dive_talk.md", final_kwargs["content"])
+        self.assertEqual(final_kwargs["file"].filename, "transcript_deep_dive_talk.md")
         self.assertEqual(final_kwargs["file"].fp.read().decode("utf-8"), long_transcript)
         msg_nw._status_msg.delete.assert_awaited_once()
         # History caps oversized assistant response
-        self.assertIn("attached as transcript_deep_dive_talk.txt", self.bot.message_history[55][1]["content"])
+        self.assertIn("attached as transcript_deep_dive_talk.md", self.bot.message_history[55][1]["content"])
 
         # 2. Webhook path sends file_bytes + filename via send_via_webhook
         self.bot.send_via_webhook = AsyncMock(return_value=True)
@@ -2219,7 +2219,7 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
             asyncio.run(self.bot.on_message(msg_wh))
 
         wh_kwargs = self.bot.send_via_webhook.call_args.kwargs
-        self.assertEqual(wh_kwargs["filename"], "transcript_quick_clip.txt")
+        self.assertEqual(wh_kwargs["filename"], "transcript_quick_clip.md")
         self.assertEqual(wh_kwargs["file_bytes"].decode("utf-8"), long_transcript)
         self.assertLessEqual(len(wh_kwargs["content"]), 2000)
         self.assertIn("transcript-only mode (auto-downgraded)", wh_kwargs["content"])
@@ -2302,7 +2302,7 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
         asyncio.run(bot_mod.info_command.callback(info_inter))
         info_embed = info_inter.response.send_message.call_args.kwargs["embed"]
         fields = {f.name: f.value for f in info_embed.fields}
-        self.assertEqual(fields["📄 Long Output File"], "Attach `.txt` if `>4,000` chars or file task")
+        self.assertEqual(fields["📄 Long Output File"], "Attach `.md`/code if `>4,000` chars or file task")
         self.assertIn("Video: **Yes** (`transcript_only`)", fields["🧭 Decision Routing"])
         self.assertIn("File: **Yes**", fields["🧭 Decision Routing"])
 
@@ -2339,12 +2339,12 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
         ):
             asyncio.run(self.bot.on_message(msg_normal))
         self.assertTrue(mock_dec_norm.call_args.kwargs["allow_file_output"])
-        # Only initial status reply; no .txt file attachment reply; second chunk sent via channel.send
+        # Only initial status reply; no file attachment reply; second chunk sent via channel.send
         self.assertEqual(msg_normal.reply.call_count, 1)
         self.assertEqual(msg_normal.channel.send.await_count, 1)
 
-        # 2. Normal response exceeding 4,000 chars attaches as response.txt with length header
-        very_long = "Paragraph content here. " * 180
+        # 2. Normal response exceeding 4,000 chars attaches as response.md with length header
+        very_long = "## History of Rome\n\n" + ("Paragraph content here. " * 180)
         self.assertGreater(len(very_long), 4000)
         msg_long = _make_discord_message(132, "give me a full history of Rome", bot_user=self.bot.user)
         with patch.object(
@@ -2355,11 +2355,12 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
             asyncio.run(self.bot.on_message(msg_long))
         self.assertEqual(msg_long.reply.call_count, 2)
         long_kwargs = msg_long.reply.call_args_list[1].kwargs
-        self.assertEqual(long_kwargs["file"].filename, "response.txt")
+        self.assertEqual(long_kwargs["file"].filename, "response.md")
         self.assertIn("Response is ", long_kwargs["content"])
 
-        # 3. File-oriented task (writing a program, 1,200 chars < 4,000) attaches as response.txt
-        program_out = "```python\n" + ("def step():\n    return 42\n\n" * 45) + "```"
+        # 3a. Standalone single-code-block Python program unwraps fences and attaches as script.py
+        raw_py = "def step():\n    return 42\n\n" * 45
+        program_out = f"```python\n{raw_py}```"
         self.assertGreaterEqual(len(program_out), bot_mod.FILE_OUTPUT_TASK_MIN_CHARS)
         self.assertLess(len(program_out), 4000)
         msg_prog = _make_discord_message(133, "write a python program to manage todos", bot_user=self.bot.user)
@@ -2371,8 +2372,46 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
             asyncio.run(self.bot.on_message(msg_prog))
         self.assertEqual(msg_prog.reply.call_count, 2)
         prog_kwargs = msg_prog.reply.call_args_list[1].kwargs
-        self.assertEqual(prog_kwargs["file"].filename, "response.txt")
-        self.assertIn("Output attached as `response.txt`", prog_kwargs["content"])
+        self.assertEqual(prog_kwargs["file"].filename, "script.py")
+        self.assertIn("Output attached as `script.py`", prog_kwargs["content"])
+        self.assertIn("```python", prog_kwargs["content"])  # Preview keeps syntax-highlighted fence
+        attached_py = prog_kwargs["file"].fp.read().decode("utf-8")
+        self.assertFalse(attached_py.startswith("```"))  # Attached .py has fences stripped
+        self.assertEqual(attached_py, raw_py[:-1])
+
+        # 3b. Mixed prose + code block stays response.md (never strips explanation)
+        mixed_out = "Here is the Python todo manager:\n\n" + program_out + "\n\nRun it with `python3 script.py`."
+        msg_mixed = _make_discord_message(137, "write a python program with usage instructions", bot_user=self.bot.user)
+        with patch.object(
+            bot_mod,
+            "decide_message_routing",
+            new=AsyncMock(return_value=decision_agent.RoutingDecision(wants_file_output=True)),
+        ), patch.object(bot_mod, "get_llm_response", new=AsyncMock(return_value=mixed_out)):
+            asyncio.run(self.bot.on_message(msg_mixed))
+        self.assertEqual(msg_mixed.reply.call_count, 2)
+        mixed_kwargs = msg_mixed.reply.call_args_list[1].kwargs
+        self.assertEqual(mixed_kwargs["file"].filename, "response.md")
+        self.assertEqual(mixed_kwargs["file"].fp.read().decode("utf-8"), mixed_out)
+
+        # 3c. Helper edge cases: multi-block stays .md, standalone JSON/SRT unwrap properly
+        two_blocks = "```python\na = 1\n```\n```python\nb = 2\n```"
+        fn_two, body_two = bot_mod._prepare_response_file_attachment(two_blocks, "two scripts", [], [], None)
+        self.assertEqual(fn_two, "response.md")
+        self.assertEqual(body_two, two_blocks)
+
+        fn_json, body_json = bot_mod._prepare_response_file_attachment('```json\n{"ok": true}\n```', "config", [], [], None)
+        self.assertEqual(fn_json, "data.json")
+        self.assertEqual(body_json, '{"ok": true}')
+
+        fn_srt, body_srt = bot_mod._prepare_response_file_attachment(
+            "```srt\n1\n00:00:00,000 --> 00:00:02,000\nHello\n```",
+            "transcribe this",
+            [{"title": "Demo Clip"}],
+            [],
+            media_utils.VIDEO_MODE_TRANSCRIPT_ONLY,
+        )
+        self.assertEqual(fn_srt, "transcript_demo_clip.srt")
+        self.assertEqual(body_srt, "1\n00:00:00,000 --> 00:00:02,000\nHello")
 
         # 4. Very short output (120 chars) on wants_file_output=True without explicit request stays inline
         short_transcript = "They said: Hey, don't forget to pick up milk on the way home."
@@ -2385,7 +2424,7 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
             asyncio.run(self.bot.on_message(msg_short))
         self.assertEqual(msg_short.reply.call_count, 1)  # No attachment; edited inline
 
-        # 5. Explicit request ("put this in a .txt file") attaches even when short
+        # 5. Explicit .txt request ("put this in a .txt file") honors .txt even when short
         msg_explicit = _make_discord_message(135, "put a 3-item grocery list in a .txt file", bot_user=self.bot.user)
         with patch.object(
             bot_mod,
@@ -2396,7 +2435,7 @@ class TestBotAudioVideoEndToEnd(unittest.TestCase):
         self.assertEqual(msg_explicit.reply.call_count, 2)
         self.assertEqual(msg_explicit.reply.call_args_list[1].kwargs["file"].filename, "response.txt")
 
-        # 6. Threshold 0 disables ALL .txt attachments and passes allow_file_output=False
+        # 6. Threshold 0 disables ALL file attachments and passes allow_file_output=False
         self.bot.long_response_file_threshold = 0
         msg_off = _make_discord_message(136, "put this program in a text file", bot_user=self.bot.user)
         with patch.object(

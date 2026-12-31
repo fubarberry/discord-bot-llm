@@ -1437,12 +1437,16 @@ class TestGeminiDecisionsAPI(unittest.IsolatedAsyncioTestCase):
     async def test_file_output_decision_routing_and_explicit_request_detection(self):
         # Explicit natural-language file request regex: positives & non-false-positives
         self.assertTrue(decision_agent.prompt_requests_file_output("put this in a text file"))
+        self.assertTrue(decision_agent.prompt_requests_file_output("put this in a markdown file"))
         self.assertTrue(decision_agent.prompt_requests_file_output("Export the transcript as a .txt file"))
+        self.assertTrue(decision_agent.prompt_requests_file_output("Export this guide as a .md file"))
+        self.assertTrue(decision_agent.prompt_requests_file_output("send this config as a .json file"))
         self.assertTrue(decision_agent.prompt_requests_file_output("attach it as a file please"))
         self.assertTrue(decision_agent.prompt_requests_file_output("give me your answer as a txt file"))
         self.assertFalse(decision_agent.prompt_requests_file_output("how do I write to a text file in Python?"))
         self.assertFalse(decision_agent.prompt_requests_file_output("explain the history of Rome in detail"))
         self.assertFalse(decision_agent.prompt_requests_file_output("what is a .txt file?"))
+        self.assertFalse(decision_agent.prompt_requests_file_output("what is a .md file?"))
 
         # JSON + regex fallback parsing and allow_file_output invariant
         d_json = parse_routing_decision(

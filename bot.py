@@ -1340,13 +1340,128 @@ def chunk_discord_message(content: str, max_len: int = 2000) -> List[str]:
     return chunks or [content]
 
 
+_CODE_FENCE_LANG_EXT: Dict[str, Tuple[str, str]] = {
+    "python": ("script", ".py"),
+    "py": ("script", ".py"),
+    "py3": ("script", ".py"),
+    "javascript": ("script", ".js"),
+    "js": ("script", ".js"),
+    "mjs": ("script", ".mjs"),
+    "cjs": ("script", ".cjs"),
+    "typescript": ("script", ".ts"),
+    "ts": ("script", ".ts"),
+    "jsx": ("component", ".jsx"),
+    "tsx": ("component", ".tsx"),
+    "html": ("page", ".html"),
+    "htm": ("page", ".html"),
+    "css": ("styles", ".css"),
+    "scss": ("styles", ".scss"),
+    "svg": ("graphic", ".svg"),
+    "json": ("data", ".json"),
+    "jsonc": ("data", ".json"),
+    "yaml": ("config", ".yaml"),
+    "yml": ("config", ".yaml"),
+    "toml": ("config", ".toml"),
+    "ini": ("config", ".ini"),
+    "xml": ("data", ".xml"),
+    "csv": ("data", ".csv"),
+    "tsv": ("data", ".tsv"),
+    "sql": ("query", ".sql"),
+    "bash": ("script", ".sh"),
+    "sh": ("script", ".sh"),
+    "shell": ("script", ".sh"),
+    "zsh": ("script", ".sh"),
+    "powershell": ("script", ".ps1"),
+    "ps1": ("script", ".ps1"),
+    "bat": ("script", ".bat"),
+    "batch": ("script", ".bat"),
+    "cmd": ("script", ".bat"),
+    "c": ("program", ".c"),
+    "h": ("header", ".h"),
+    "cpp": ("program", ".cpp"),
+    "c++": ("program", ".cpp"),
+    "cxx": ("program", ".cpp"),
+    "hpp": ("header", ".hpp"),
+    "csharp": ("program", ".cs"),
+    "cs": ("program", ".cs"),
+    "c#": ("program", ".cs"),
+    "java": ("Main", ".java"),
+    "kotlin": ("main", ".kt"),
+    "kt": ("main", ".kt"),
+    "go": ("main", ".go"),
+    "golang": ("main", ".go"),
+    "rust": ("main", ".rs"),
+    "rs": ("main", ".rs"),
+    "swift": ("main", ".swift"),
+    "ruby": ("script", ".rb"),
+    "rb": ("script", ".rb"),
+    "php": ("script", ".php"),
+    "lua": ("script", ".lua"),
+    "r": ("script", ".r"),
+    "perl": ("script", ".pl"),
+    "pl": ("script", ".pl"),
+    "markdown": ("response", ".md"),
+    "md": ("response", ".md"),
+    "text": ("response", ".txt"),
+    "txt": ("response", ".txt"),
+    "plaintext": ("response", ".txt"),
+    "srt": ("subtitles", ".srt"),
+    "vtt": ("subtitles", ".vtt"),
+    "diff": ("changes", ".diff"),
+    "patch": ("changes", ".patch"),
+}
+
+_EXPLICIT_TXT_EXT_RE = re.compile(
+    r"(?:(?<!\w)\.txt\b|\btxt\s+file\b|\bplain\s+text\s+file\b)",
+    re.IGNORECASE,
+)
+
+
+def _extract_standalone_code_block(text: str) -> Optional[Tuple[str, str]]:
+    """
+    If `text` consists strictly of a single fenced code/data block (no surrounding prose
+    and no inner fence boundaries) with a recognized language tag, returns `(lang, inner_code)`.
+    Otherwise returns None.
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return None
+    open_match = re.match(r"^(`{3,}|~{3,})([a-zA-Z0-9_+#.-]+)[ \t]*\r?\n", stripped)
+    if not open_match:
+        return None
+    fence = open_match.group(1)
+    fence_char = fence[0]
+    fence_len = len(fence)
+    lang = open_match.group(2).strip().lower()
+    if lang not in _CODE_FENCE_LANG_EXT:
+        return None
+
+    rest = stripped[open_match.end():]
+    close_match = re.search(
+        rf"\r?\n[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$",
+        rest,
+    )
+    if not close_match:
+        return None
+
+    inner = rest[:close_match.start()]
+    # Ensure there is no intermediate closing fence (i.e. multiple code blocks in one response)
+    inner_fence_re = re.compile(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", re.MULTILINE)
+    if inner_fence_re.search(inner):
+        return None
+
+    return lang, inner
+
+
 def _build_response_text_filename(
     prompt: str,
     videos: List[Dict[str, Any]],
     audio: List[Dict[str, Any]],
     actual_video_mode: Optional[str],
+    extension: str = ".md",
 ) -> str:
-    """Builds a safe ASCII .txt filename for attaching long or file-oriented responses."""
+    """Builds a safe ASCII filename (defaulting to .md) for attaching long or file-oriented responses."""
+    ext = extension if extension.startswith(".") else f".{extension}"
     raw_label = ""
     if videos and isinstance(videos[0], dict):
         raw_label = str(videos[0].get("title") or videos[0].get("label") or videos[0].get("filename") or "")
@@ -1360,12 +1475,53 @@ def _build_response_text_filename(
         or any(word in prompt_lower for word in ("transcript", "transcribe", "transcription"))
     )
     if wants_transcript:
-        return f"transcript_{slug}.txt" if slug else "transcript.txt"
+        return f"transcript_{slug}{ext}" if slug else f"transcript{ext}"
     if videos:
-        return f"video_{slug}.txt" if slug else "video_response.txt"
+        return f"video_{slug}{ext}" if slug else f"video_response{ext}"
     if audio:
-        return f"audio_{slug}.txt" if slug else "audio_response.txt"
-    return "response.txt"
+        return f"audio_{slug}{ext}" if slug else f"audio_response{ext}"
+    return f"response{ext}"
+
+
+def _prepare_response_file_attachment(
+    clean_body: str,
+    prompt: str,
+    videos: List[Dict[str, Any]],
+    audio: List[Dict[str, Any]],
+    actual_video_mode: Optional[str],
+    user_prompt: Optional[str] = None,
+) -> Tuple[str, str]:
+    """
+    Determines the attachment `(filename, file_content)` for an exported response:
+    1. Honors an explicit `.txt` / plain text file request from the user.
+    2. If the entire response is a single fenced code/data block (no surrounding prose)
+       with a recognized language tag, unwraps the outer fence and uses the native
+       extension (e.g., `script.py`, `data.json`, `page.html`, `subtitles.srt`).
+    3. Otherwise defaults to Markdown (`.md`) so Discord renders headings, formatting,
+       code blocks, and tables natively.
+    """
+    explicit_src = user_prompt if user_prompt is not None else prompt
+    explicit_txt = bool(explicit_src and _EXPLICIT_TXT_EXT_RE.search(explicit_src))
+
+    standalone = _extract_standalone_code_block(clean_body)
+    if explicit_txt:
+        content = standalone[1] if standalone and standalone[0] in ("text", "txt", "plaintext") else clean_body
+        filename = _build_response_text_filename(prompt, videos, audio, actual_video_mode, extension=".txt")
+        return filename, content
+
+    if standalone is not None:
+        lang, inner_code = standalone
+        base_name, ext = _CODE_FENCE_LANG_EXT[lang]
+        if ext in (".srt", ".vtt") and (videos or audio):
+            filename = _build_response_text_filename(prompt, videos, audio, actual_video_mode, extension=ext)
+        elif ext in (".md", ".txt") and (videos or audio):
+            filename = _build_response_text_filename(prompt, videos, audio, actual_video_mode, extension=ext)
+        else:
+            filename = f"{base_name}{ext}"
+        return filename, inner_code
+
+    filename = _build_response_text_filename(prompt, videos, audio, actual_video_mode, extension=".md")
+    return filename, clean_body
 
 
 def _should_attach_response_file(
@@ -1376,12 +1532,12 @@ def _should_attach_response_file(
     routing_decision: Any = None,
 ) -> Tuple[bool, str]:
     """
-    Determines whether a response should be attached as a .txt file.
+    Determines whether a response should be attached as a file (.md / code / .txt).
 
     Returns (should_attach, reason) where reason is:
     - ""         : send inline (chunked across messages if > 2000 chars)
     - "length"   : response exceeds the configured long-output character threshold (default 4000)
-    - "explicit" : user explicitly asked for a text file / attachment
+    - "explicit" : user explicitly asked for a file / attachment
     - "task"     : decision model determined the task specifically benefits from an external file
                    (e.g., writing a full program/script or transcribing media) and output is substantial
     """
@@ -1408,7 +1564,7 @@ def _build_long_response_message(
     reason: str = "length",
 ) -> str:
     """
-    Formats a concise <= max_len Discord reply summarizing an attached .txt output,
+    Formats a concise <= max_len Discord reply summarizing an attached file output,
     including a safe preview snippet and all trailing -# footer lines.
     """
     if reason == "length":
@@ -4168,7 +4324,7 @@ class LLMBot(commands.Bot):
         """
         Records usage/cost metadata, updates text-only conversation history, increments
         media quotas, cooldowns, summary cache, and dedup history on success only,
-        appends footers, and delivers the reply (attaching a .txt file for very long
+        appends footers, and delivers the reply (attaching a .md/code file for very long
         outputs or file-oriented tasks).
         """
         images = images or []
@@ -4359,11 +4515,17 @@ class LLMBot(commands.Bot):
             prompt=explicit_prompt_text,
             routing_decision=routing_decision,
         )
-        attachment_filename = (
-            _build_response_text_filename(prompt, videos, audio, actual_video_mode)
-            if will_attach_file
-            else ""
-        )
+        if will_attach_file:
+            attachment_filename, attachment_text = _prepare_response_file_attachment(
+                clean_body=clean_body,
+                prompt=prompt,
+                videos=videos,
+                audio=audio,
+                actual_video_mode=actual_video_mode,
+                user_prompt=explicit_prompt_text,
+            )
+        else:
+            attachment_filename, attachment_text = "", ""
 
         history.append({"role": "user", "content": history_prompt})
         if len(llm_response) > MAX_HISTORY_ASSISTANT_CHARS:
@@ -4468,7 +4630,7 @@ class LLMBot(commands.Bot):
             return
 
         if will_attach_file:
-            attachment_bytes = clean_body.encode("utf-8")
+            attachment_bytes = attachment_text.encode("utf-8")
             summary_content = _build_long_response_message(
                 clean_body,
                 attachment_filename,
@@ -6350,7 +6512,7 @@ async def info_command(interaction: discord.Interaction):
             embed.add_field(name="⏱️ Timeout", value=f"Primary TTFT: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
 
         long_thresh = getattr(bot, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD)
-        long_file_str = f"Attach `.txt` if `>{long_thresh:,}` chars or file task" if long_thresh > 0 else "Disabled (split messages)"
+        long_file_str = f"Attach `.md`/code if `>{long_thresh:,}` chars or file task" if long_thresh > 0 else "Disabled (split messages)"
         embed.add_field(name="📄 Long Output File", value=long_file_str, inline=True)
 
         img_role_str = bot._get_image_role_display(getattr(interaction, "guild", None))
@@ -6399,7 +6561,7 @@ async def info_command(interaction: discord.Interaction):
             embed.add_field(name="⏱️ Timeout", value=f"Primary TTFT: `{bot.gemini_timeout}s` | Fallback: `{bot.gemini_fallback_timeout}s`", inline=True)
 
         long_thresh = getattr(bot, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD)
-        long_file_str = f"Attach `.txt` if `>{long_thresh:,}` chars or file task" if long_thresh > 0 else "Disabled (split messages)"
+        long_file_str = f"Attach `.md`/code if `>{long_thresh:,}` chars or file task" if long_thresh > 0 else "Disabled (split messages)"
         embed.add_field(name="📄 Long Output File", value=long_file_str, inline=True)
 
         img_role_str = bot._get_image_role_display(getattr(interaction, "guild", None))
@@ -7519,8 +7681,8 @@ async def video_cache_command(interaction: discord.Interaction, clear: bool = Fa
     )
 
 
-@app_commands.command(name="longoutput", description="View or set the character limit for attaching long replies as .txt files (Admin only).")
-@app_commands.describe(threshold="Character count above which replies attach as a .txt file (500 - 20000; 0 disables).")
+@app_commands.command(name="longoutput", description="View or set the character limit for attaching long replies as .md/code files (Admin only).")
+@app_commands.describe(threshold="Character count above which replies attach as a file (500 - 20000; 0 disables).")
 @app_commands.default_permissions(administrator=True)
 async def long_output_command(interaction: discord.Interaction, threshold: Optional[int] = None):
     if interaction.guild and not interaction.user.guild_permissions.administrator:
@@ -7532,13 +7694,13 @@ async def long_output_command(interaction: discord.Interaction, threshold: Optio
         curr = getattr(bot, "long_response_file_threshold", DEFAULT_LONG_RESPONSE_FILE_THRESHOLD)
         if curr > 0:
             await interaction.response.send_message(
-                f"Current long-output attachment threshold: **`>{curr:,}` characters** (also attaches `.txt` for file-oriented tasks like writing programs/transcripts or explicit file requests).\n"
+                f"Current long-output attachment threshold: **`>{curr:,}` characters** (attaches `.md` by default, native code/data files for standalone code blocks, or `.txt` when explicitly requested; also triggers for file-oriented tasks like programs/transcripts).\n"
                 f"-# Pass `threshold:0` to disable file attachments and split replies into multiple messages instead.",
                 ephemeral=True,
             )
         else:
             await interaction.response.send_message(
-                "Long-output `.txt` file attachments are currently **disabled** (`0`). Long replies are split across multiple messages.",
+                "Long-output file attachments are currently **disabled** (`0`). Long replies are split across multiple messages.",
                 ephemeral=True,
             )
         return
@@ -7554,12 +7716,12 @@ async def long_output_command(interaction: discord.Interaction, threshold: Optio
     bot.save_settings()
     if threshold == 0:
         await interaction.response.send_message(
-            "✅ Long-output `.txt` file attachments **disabled**. Replies over 2,000 characters will be split across messages.",
+            "✅ Long-output file attachments **disabled**. Replies over 2,000 characters will be split across messages.",
             ephemeral=True,
         )
     else:
         await interaction.response.send_message(
-            f"✅ Replies exceeding **`{threshold:,}` characters** (or file-oriented tasks like programs/transcripts) will now be attached as a `.txt` file with a short inline preview.",
+            f"✅ Replies exceeding **`{threshold:,}` characters** (or file-oriented tasks like programs/transcripts) will now be attached as a `.md`/code file with a short inline preview.",
             ephemeral=True,
         )
 
@@ -7606,7 +7768,7 @@ async def help_command(interaction: discord.Interaction):
     embed.add_field(name="/imagine [prompt] [transparent] [image] [image2]", value="Generates, edits, or combines images (1K max, optional transparent PNG, up to 2 input images).", inline=False)
     embed.add_field(name="/videomode, /videomodel, /videoduration, /videocache", value="Admin controls for video mode (`agentic` / `audio_only` / `transcript_only` / `off`; decision model may auto-downgrade), dedicated media model, max durations (clipping supported), and summary cache.", inline=False)
     embed.add_field(name="/videolimit, /videorole, /budget", value="Admin controls for daily A/V quotas & cooldown, optional role restriction, and daily/monthly USD spend circuit breakers.", inline=False)
-    embed.add_field(name="/longoutput [chars]", value="Sets character threshold for attaching long replies (and file-oriented tasks) as `.txt` files (Admin only; default `4000`, `0` disables).", inline=False)
+    embed.add_field(name="/longoutput [chars]", value="Sets character threshold for attaching long replies (and file-oriented tasks) as `.md`/code files (Admin only; default `4000`, `0` disables).", inline=False)
     embed.add_field(name="/timeout, /fallbacktimeout", value="Sets primary TTFT and fallback Gemini timeouts in seconds (Admin only).", inline=False)
     embed.add_field(name="/temp [0.0 - 2.0]", value="Sets the model temperature between 0.0 and 2.0 (Admin only). Default is 0.7.", inline=False)
     embed.add_field(name="/setprompt [name|custom]", value="Sets the bot's system prompt. This disables random mode.", inline=False)
